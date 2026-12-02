@@ -46,9 +46,9 @@ teddiebox remembers the position of every story, also across power-off.
   forward, the smaller one back.
 - **Slap the side** of the box: right side forward, left side back.
 
-Because a press could be a hold, volume changes when the ear is released rather
-than when it is pressed. Set `ears_skip = no` in `config.txt` to get stock ear
-behaviour: volume changes on press, and slapping still skips.
+Volume changes when the ear is released, as on a stock box. Set `ears_skip = no`
+in `config.txt` to get stock ear behaviour: holding an ear does not skip, and
+slapping still does.
 
 ### Trusted CA on the SD card
 
