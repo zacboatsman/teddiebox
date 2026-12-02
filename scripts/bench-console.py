@@ -54,7 +54,11 @@ def self_test():
 
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--port", default="/dev/ttyUSB0")
+ap.add_argument(
+    "--port",
+    default=os.environ.get("PORT", "/dev/ttyUSB0"),
+    help="serial port; defaults to $PORT, as in scripts/flash.sh, else /dev/ttyUSB0",
+)
 ap.add_argument("--send", help="line to write once the reader is listening")
 ap.add_argument("--send-after", type=float, default=0.5, help="seconds to listen before sending")
 ap.add_argument("--until", help="regex that ends the capture as soon as it matches")

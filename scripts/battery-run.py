@@ -371,7 +371,11 @@ def say(message):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--port", default="/dev/ttyUSB0")
+    ap.add_argument(
+        "--port",
+        default=os.environ.get("PORT", "/dev/ttyUSB0"),
+        help="serial port; defaults to $PORT, as in scripts/flash.sh, else /dev/ttyUSB0",
+    )
     ap.add_argument("--out", help="CSV to write (required unless --self-test)")
     ap.add_argument(
         "--every",

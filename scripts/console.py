@@ -24,7 +24,8 @@ import select
 import subprocess
 import sys
 
-DEFAULT_PORT = "/dev/ttyUSB0"
+# The variable scripts/flash.sh reads, so one setting serves both.
+DEFAULT_PORT = os.environ.get("PORT", "/dev/ttyUSB0")
 
 
 def frame(line):
@@ -165,7 +166,11 @@ def self_test():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--port", default=DEFAULT_PORT)
+    ap.add_argument(
+        "--port",
+        default=DEFAULT_PORT,
+        help="serial port; defaults to $PORT, else /dev/ttyUSB0",
+    )
     ap.add_argument("--log", help="tee the session to a file, so it is still a record")
     ap.add_argument(
         "--check-owner",

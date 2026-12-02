@@ -142,8 +142,11 @@ Follow [Conventional Commits](https://www.conventionalcommits.org/):
 - One program at a time owns the serial port. Stop any capture before flashing.
   `just console` refuses to start while a capture runs, and `just flash`
   refuses while a console is open.
+- The scripts use the serial port in `PORT`, or `/dev/ttyUSB0` without it.
+  On macOS the adapter is a `/dev/cu.*` device (`ls /dev/cu.*` with it
+  plugged in); set `PORT` to it in `.envrc.local`.
 - After `esptool` or `espflash`, set the port again before reading it:
-  `stty -F /dev/ttyUSB0 115200 raw -echo -echoe -echok -crtscts`.
+  `stty -F "$PORT" 115200 raw -echo -echoe -echok -crtscts`.
   `scripts/flash.sh` and `scripts/battery-run.py` do this themselves.
 - `espflash` must touch the port before `esptool` does. After a failed
   `espflash`, run no `esptool` command. A power cycle is the only recovery.

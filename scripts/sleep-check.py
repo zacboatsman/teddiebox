@@ -172,7 +172,11 @@ def self_test():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--port", default="/dev/ttyUSB0")
+    ap.add_argument(
+        "--port",
+        default=os.environ.get("PORT", "/dev/ttyUSB0"),
+        help="serial port; defaults to $PORT, as in scripts/flash.sh, else /dev/ttyUSB0",
+    )
     ap.add_argument("--out", help="where to write the record, for pasting into the handover")
     ap.add_argument("--log", default="/tmp/sleep-check.log", help="raw console capture")
     ap.add_argument("--self-test", action="store_true")
