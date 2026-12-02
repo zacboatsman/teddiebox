@@ -195,6 +195,9 @@
             # `just deny`: advisories, licences and sources of every
             # dependency, against deny.toml.
             pkgs.cargo-deny
+            # The scripts are written against GNU `stat` and `stty`, whose
+            # options macOS's own versions do not take.
+            pkgs.coreutils
             # `just lint-scripts`: the shell and Python under scripts/.
             pkgs.shellcheck
             pkgs.ruff
