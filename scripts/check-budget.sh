@@ -40,6 +40,16 @@ if [ "$region" -lt "$floor" ]; then
     exit 1
 fi
 
+# Where the RAM the stack does not get goes. IRAM code counts too: the linker
+# script reserves its size in DRAM (`.rwdata_dummy`).
+sections="$(xtensa-esp32s3-elf-size -A "$ELF")"
+sum() {
+    awk -v pattern="$1" '$1 ~ pattern { total += $2 } END { print total + 0 }' <<< "$sections"
+}
+echo "budget: statics $(sum '^[.](data|data[.]wifi|bss|noinit)$') bytes," \
+    "IRAM code $(sum '^[.](vectors|rwtext|rwtext[.]wifi)$') bytes," \
+    "RTC fast $(sum '^[.]rtc_fast[.]') bytes, RTC slow $(sum '^[.]rtc_slow[.]') bytes"
+
 image="$(mktemp)"
 trap 'rm -f "$image"' EXIT
 # --flash-size as in scripts/flash.sh: espflash's offline default of 4 MB
