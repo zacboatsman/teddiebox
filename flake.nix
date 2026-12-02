@@ -151,6 +151,16 @@
           extraInputs = [ xtensaGcc ];
         };
 
+        # The chip's mask ROM with its symbols. The firmware calls into it,
+        # and scripts/stack-depth.py follows those calls.
+        romElf = pkgs.runCommand "esp32s3-rom-elf" {
+          src = pkgs.fetchurl {
+            url = "https://github.com/espressif/esp-rom-elfs/releases/download/"
+              + "20260528/esp-rom-elfs-20260528.tar.gz";
+            hash = "sha256-yqRj08vvJDClo1hHwdny8VJAOxeoAgUJJ/9gyNpU/kY=";
+          };
+        } "tar -xzf $src esp32s3_rev0_rom.elf && mv esp32s3_rev0_rom.elf $out";
+
         # teddiebox-opus-sys resolves the archive for whatever target cargo
         # is building, so each one gets its own variable.
         opusEnv = target: lib: {
@@ -162,7 +172,7 @@
       in
       {
         packages = {
-          inherit opusHost opusDevice xtensaGcc;
+          inherit opusHost opusDevice romElf xtensaGcc;
 
           # What evaluating this flake reads but no package refers to: the
           # flake inputs, and the esp-idf checkout nixpkgs-esp-dev reads its
@@ -233,6 +243,7 @@
 
           # bindgen finds libclang by this variable and by nothing else.
           LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
+
         }
         // builtins.listToAttrs [
           (opusEnv hostTarget opusHost)

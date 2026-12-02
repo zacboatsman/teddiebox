@@ -1,5 +1,7 @@
 [build]
 target = "xtensa-esp32s3-none-elf"
+# Gives each unit the directory for its remarks (below).
+rustc-wrapper = "../scripts/rustc-remarks.sh"
 
 # Without these two link arguments, linking fails with undefined interrupt
 # symbols such as CORE0_DRAM0_PMS.
@@ -7,6 +9,10 @@ target = "xtensa-esp32s3-none-elf"
 rustflags = [
   "-C", "link-arg=-nostartfiles",
   "-C", "link-arg=-Wl,-Tlinkall.x",
+  # Each function's frame layout, which scripts/stack-depth.py bounds the
+  # stack with. A flag here rather than in the wrapper, so that cargo
+  # rebuilds a unit compiled without it.
+  "-C", "remark=stack-frame-layout",
 ]
 
 [unstable]

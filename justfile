@@ -13,7 +13,7 @@ check: quick lint host-tests device-checks images
 # the gates that compile nothing, so CI reports them first
 quick: fmt deny lint-scripts lint-workflows machete
 
-# the host test suite and the bench scripts' self-tests
+# the host test suite and the scripts' self-tests
 host-tests: test scripts
 
 # the library crates and the decoder against the device target
@@ -87,11 +87,13 @@ test: vendor
     # tests, so the patch cannot drift from what it claims.
     cargo test --quiet --manifest-path firmware/vendor/smoltcp/Cargo.toml --target-dir target/vendor-smoltcp --lib iface::neighbor
 
-# The bench scripts' own self-tests
+# The scripts' own self-tests
 #
-# Two of these scripts parse the firmware's output. Without tests, a parser
-# quietly stops matching when a print statement is reworded.
+# Two of the bench scripts parse the firmware's output. Without tests, a
+# parser quietly stops matching when a print statement is reworded. A mistake
+# in the stack bound reports a stack shallower than it is.
 scripts:
+    python3 scripts/stack-depth.py --self-test
     python3 scripts/battery-run.py --self-test
     python3 scripts/sleep-check.py --self-test
     python3 scripts/console.py --self-test
