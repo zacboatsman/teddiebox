@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
 # Fails a firmware build that the box could not run or could not receive.
 #
-# Stack: the stack region is whatever RAM the statics leave over, so a new
-# static shrinks it without any compiler complaint. Too small a region shows
-# only on the box, as a stack-guard panic in the middle of a story, and a box
-# that overflows at boot needs J100 shorted to recover. The build cannot see
-# how deep the stack goes, so the floor is the deepest use the box's `stack`
-# command has measured (33,820 bytes, a boot and a story) plus one 4,096-byte
-# page buffer, the size of the local whose second copy overflowed the stack
-# with 1,020 bytes to spare. Raising the deepest use means measuring it again
-# with `stack`, then changing DEEPEST_MEASURED here.
+# Stack: the stack region is whatever RAM the statics leave over. A new
+# static shrinks it, and a deeper call chain or a larger local needs more of
+# it, without any compiler complaint. Too little shows only on the box, as a
+# stack-guard panic in the middle of a story, and a box that overflows at
+# boot needs J100 shorted to recover. scripts/stack-depth.py bounds the
+# deepest the stack can go, from the image, and the region must hold that.
+# Where it finds no bound, such as at a new function pointer, it names what
+# scripts/stack-depth.toml has to resolve.
 #
 # Image: an image larger than its OTA slot flashes nowhere and can never be
 # downloaded. espflash sizes the app image the way it will be written and
@@ -19,10 +18,13 @@ set -euo pipefail
 
 ELF="${1:-firmware/target/xtensa-esp32s3-none-elf/release/teddiebox-firmware}"
 TABLE="${TABLE:-partitions.csv}"
+RESOLUTIONS="${RESOLUTIONS:-scripts/stack-depth.toml}"
+# Written beside the image by scripts/rustc-remarks.sh.
+REMARKS="$(dirname "$ELF")/remarks"
+: "${TEDDIEBOX_ROM_ELF:?the dev shell names the chip ROM as an ELF}"
+: "${TEDDIEBOX_OPUS_STACK:?the dev shell names what libopus was measured to use}"
 
-DEEPEST_MEASURED=33820
-MARGIN=4096
-floor=$((DEEPEST_MEASURED + MARGIN))
+failed=0
 
 symbol() {
     local value
@@ -32,12 +34,19 @@ symbol() {
 }
 
 region=$(($(symbol _stack_start_cpu0) - $(symbol _stack_end_cpu0)))
-echo "budget: stack region $region bytes, floor $floor ($DEEPEST_MEASURED measured + $MARGIN)"
-if [ "$region" -lt "$floor" ]; then
-    echo "budget: the stack region is $((floor - region)) bytes below its floor." >&2
-    echo "        Something added a static. Give the RAM back, or measure with" >&2
-    echo "        \`stack\` on the box and update DEEPEST_MEASURED." >&2
-    exit 1
+if depth="$(python3 "$(dirname "${BASH_SOURCE[0]}")/stack-depth.py" --remarks "$REMARKS" \
+    "$ELF" "$TEDDIEBOX_ROM_ELF" "$RESOLUTIONS" "$TEDDIEBOX_OPUS_STACK")"; then
+    bound="$(sed -n 's/^stack: at most \([0-9]*\) bytes.*/\1/p' <<< "$depth")"
+    echo "budget: stack region $region bytes, bound $bound bytes"
+    if [ "$bound" -gt "$region" ]; then
+        echo "$depth" >&2
+        echo "budget: the stack can outgrow its region by $((bound - region)) bytes." >&2
+        echo "        Give RAM back, or make the deepest path above shallower." >&2
+        failed=1
+    fi
+else
+    echo "budget: stack region $region bytes, no bound; see above" >&2
+    failed=1
 fi
 
 # Where the RAM the stack does not get goes. IRAM code counts too: the linker
@@ -61,3 +70,5 @@ if ! out="$(espflash save-image --chip esp32s3 --flash-size 8mb \
     exit 1
 fi
 echo "budget: image $(grep -o '[0-9,]*/[0-9,]* bytes, [0-9.]*%' <<< "$out") of its slot"
+
+exit "$failed"

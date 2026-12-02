@@ -107,6 +107,9 @@ recipe is a gate in CI.
 - Gates that build firmware also check the stack and OTA-slot budgets. Flash
   with `just flash`. `just check` leaves a release image behind, and
   `scripts/flash.sh` alone flashes whatever is there.
+- Where the stack bound stops at a call it cannot follow, such as a new
+  function pointer, add the call's targets to `scripts/stack-depth.toml`,
+  with why they are the only ones.
 
 ## Commits
 

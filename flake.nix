@@ -276,6 +276,10 @@
           # bindgen finds libclang by this variable and by nothing else.
           LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
 
+          # What scripts/check-budget.sh bounds the stack with, besides the
+          # image.
+          TEDDIEBOX_ROM_ELF = romElf;
+          TEDDIEBOX_OPUS_STACK = opusStack;
         }
         // builtins.listToAttrs [
           (opusEnv hostTarget opusHost)
