@@ -1,3 +1,7 @@
+# `trim-paths` in the release profile, below. Unstable, and available because
+# the esp-rs toolchain is a nightly.
+cargo-features = ["trim-paths"]
+
 [package]
 name = "teddiebox-firmware"
 version = "0.1.0"
@@ -194,3 +198,8 @@ smoltcp = { path = "vendor/smoltcp" }
 
 [profile.release]
 opt-level = "s"
+# Panic locations name source files, and without this they are absolute
+# paths: the builder's home directory and checkout went into every image,
+# and a deeper checkout made a larger image with less stack. Trimmed, the
+# image is the same wherever it is built. Compiler messages keep full paths.
+trim-paths = ["macro", "object"]
