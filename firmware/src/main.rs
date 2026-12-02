@@ -2191,7 +2191,7 @@ async fn bring_up(
 
     // Joining is mostly waiting for the access point, so the key's one-time
     // setup runs during it, after the join request is sent (hence the yield).
-    // See `tls::Client::warm`.
+    // See `tls::warm`.
     //
     // Not while audio plays: the setup blocks the executor long enough to
     // interrupt playback. Then the first handshake
@@ -2200,7 +2200,7 @@ async fn bring_up(
         let (connected, ()) = embassy_futures::join::join(session.connect(), async {
             embassy_futures::yield_now().await;
             match tls {
-                Some(tls) if !PLAYING.load(Ordering::Relaxed) => tls.warm(),
+                Some(tls) if !PLAYING.load(Ordering::Relaxed) => tls::warm(tls),
                 Some(_) => {
                     esp_println::println!("teddiebox: tls not warming the key during playback")
                 }

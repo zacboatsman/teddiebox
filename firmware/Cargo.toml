@@ -80,54 +80,15 @@ esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32s3"] }
 esp-storage = { version = "0.10.0", features = ["critical-section"] }
 embedded-sdmmc = { version = "0.10", default-features = false }
 
-# TLS, because teddyCloud only speaks TLS 1.2. `embedded-tls` only supports
-# TLS 1.3. This crate has no `esp-hal` dependency and uses the same
-# `embedded-io-async` 0.7 as `embassy-net` and `teddiebox-cloud`, so no
-# adapter is needed.
-#
-# The features describe the one handshake the server offers
-# (ECDHE-RSA-AES256-GCM-SHA384 over secp256r1, TLS 1.2), because all of this
-# is C code that must fit in flash next to the decoder. Hardware acceleration
-# is on by default; the `nohook-*` features would turn it off.
-#
-# This list cannot remove anything: `mbedtls-rs` always enables `tls-core`,
-# `tls-server` and `tls-proto-tls13` in `mbedtls-rs-sys`, so TLS 1.3, the
-# server side and ECDHE-ECDSA are always compiled in. Removing them needs a
-# change in the vendored crate (`scripts/vendor-mbedtls-rs-sys.sh` and
-# `scripts/vendor-mbedtls-rs.sh`). The entries that actually change something
-# are `use-gcc`, `esp32s3`, `kex-ecdhe-rsa`, `alg-rsa`, `alg-sha512` and the
-# two content lengths; the rest are on anyway and listed as a record of what
-# the box needs.
-#
-# The content lengths size mbedtls's record buffers, which use the heap.
-# The default, 16384, does not fit: the handshake's RSA operation then runs
-# out of heap. 8192 cannot receive a 16 KB record, so the box asks the server
-# for smaller records; see `scripts/vendor-mbedtls-rs.sh`.
+# mbedtls on the ESP32-S3: its crypto hardware, on by default (the `nohook-*`
+# features would turn it off), and the C built with the Xtensa GCC the Nix
+# flake provides for libopus (the default is clang, which the dev shell does
+# not include). The TLS configuration itself is `teddiebox-tls`'s.
 mbedtls-rs = { version = "0.3", default-features = false, features = [
-    # Build the C with the Xtensa GCC the Nix flake provides for libopus; the
-    # default is clang, which the dev shell does not include.
     "use-gcc",
     "esp32s3",
-    "tls-core",
-    "tls-client",
-    "tls-proto-tls12",
-    "kex-ecdhe-rsa",
-    "curve-secp256r1",
-    "alg-aes",
-    "alg-gcm",
-    "alg-ecdh",
-    "alg-ecp",
-    "alg-rsa",
-    "alg-sha256",
-    "alg-sha512",
-    "x509-parse",
-    "pem-parse",
-    "pk",
-    "entropy",
-    "drbg-ctr",
-    "ssl-in-content-len-8192",
-    "ssl-out-content-len-2048",
 ] }
+teddiebox-tls = { path = "tls" }
 static_cell = "2"
 rand_core = { version = "0.10", default-features = false }
 embedded-io-async = "0.7"
@@ -178,10 +139,10 @@ mbedtls-rs-sys = { path = "vendor/mbedtls-rs-sys" }
 
 # `mbedtls-rs` 0.3.0 never calls `mbedtls_ssl_conf_max_frag_len` and keeps
 # `mbedtls_ssl_config` private, so the box cannot ask the server for smaller
-# records. It must: the input buffer above cannot hold teddyCloud's 16 KB
-# records, and cannot grow, because the handshake's RSA operation needs that
-# heap. `scripts/vendor-mbedtls-rs.sh` adds the call and explains the
-# measurements.
+# records. It must: the input buffer (`teddiebox-tls`'s content length) cannot
+# hold teddyCloud's 16 KB records, and cannot grow, because the handshake's
+# RSA operation needs that heap. `scripts/vendor-mbedtls-rs.sh` adds the call
+# and explains the measurements.
 #
 # Drop this line once a release has the max-fragment-length setting
 # (https://github.com/esp-rs/mbedtls-rs/pull/145) and `PrivateKey::warm`
