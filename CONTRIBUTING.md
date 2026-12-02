@@ -9,7 +9,8 @@
 ### With Nix (recommended)
 
 `nix develop`, or `direnv allow`. `flake.nix` provides every tool below at the
-versions CI uses, and builds libopus for the host and the device.
+versions CI uses, and builds libopus for the host and the device. It supports
+Linux on x86-64 and ARM, and macOS on Apple silicon.
 
 ### Without Nix
 

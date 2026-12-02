@@ -46,6 +46,10 @@
             arch = "aarch64-unknown-linux-gnu";
             hash = "sha256-DH2I5oBfm3egSPMH/LHfDGWGOjBsJ4Ej3HcanLbShEw=";
           };
+          aarch64-darwin = {
+            arch = "aarch64-apple-darwin";
+            hash = "sha256-VDrdluRSzFmNOdHf3w8q/2z9xUrlbOLmOtFXxneLXSs=";
+          };
         };
 
         espRustTarball = espRustTarballs.${system} or (throw
@@ -69,8 +73,12 @@
             hash = "sha256-cIvuM3rC1BwOhhr5MEe//skaBS+8tJV5JdhApB8ydxc=";
           };
 
-          nativeBuildInputs = [ pkgs.autoPatchelfHook ];
-          buildInputs = [ pkgs.zlib pkgs.stdenv.cc.cc.lib ];
+          # The Linux builds link against a conventional FHS layout, so their
+          # interpreter and library paths are rewritten into the store. The
+          # macOS build links only against system libraries, which every Mac
+          # has at the same paths, so it runs as shipped.
+          nativeBuildInputs = pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.autoPatchelfHook ];
+          buildInputs = pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.zlib pkgs.stdenv.cc.cc.lib ];
 
           # Prebuilt binaries: nothing to configure, build, or strip.
           dontConfigure = true;
