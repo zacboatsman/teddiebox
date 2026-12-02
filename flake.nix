@@ -240,6 +240,8 @@
             # The scripts are written against GNU `stat` and `stty`, whose
             # options macOS's own versions do not take.
             pkgs.coreutils
+            # `just teddycloud-test`: the test box's identity.
+            pkgs.openssl
             # `just lint-scripts`: the shell and Python under scripts/.
             pkgs.shellcheck
             pkgs.ruff

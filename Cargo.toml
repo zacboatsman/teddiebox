@@ -20,6 +20,7 @@ members = [
     "crates/trf7962a",
     "tools/fat-assumptions",
     "tools/taf2wav",
+    "tools/teddycloud-probe",
 ]
 # Device-only, and its own workspace: see its Cargo.toml.
 exclude = ["tools/xtensa-linkcheck"]
