@@ -63,6 +63,8 @@ impl Schedule {
 
     /// One idle pass: `current` is what the box would join with now, and
     /// `stored` says whether a key for it is already kept.
+    ///
+    /// An open network, with an empty passphrase, has no key.
     pub fn pass(
         &mut self,
         current: Option<(&[u8], &[u8])>,
@@ -73,7 +75,8 @@ impl Schedule {
         if playing {
             return Pass::Idle;
         }
-        let Some((ssid, passphrase)) = current else {
+        let Some((ssid, passphrase)) = current.filter(|(_, passphrase)| !passphrase.is_empty())
+        else {
             return Pass::Idle;
         };
         if stored || self.proved != Some(fingerprint(ssid, passphrase)) {
@@ -122,6 +125,19 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn an_open_network_has_no_key_to_derive() {
+        // Given
+        let mut s = Schedule::new();
+        s.proved(b"Cafe", b"");
+
+        // When
+        let derived = until_done(&mut s, b"Cafe", b"");
+
+        // Then
+        assert_eq!(derived, None);
     }
 
     #[test]
