@@ -242,6 +242,10 @@
             pkgs.coreutils
             # `just teddycloud-test`: the test box's identity.
             pkgs.openssl
+            # `just tls-heap`: tools/tls-heap and its mbedtls, built for
+            # 32-bit ARM Linux on any host.
+            pkgs.zig
+            pkgs.cargo-zigbuild
             # `just lint-scripts`: the shell and Python under scripts/.
             pkgs.shellcheck
             pkgs.ruff

@@ -24,13 +24,14 @@ images: firmware firmware-release
 
 # formatting, the gate no test or review will catch
 #
-# firmware/ and fuzz/ are workspaces of their own (see their Cargo.toml), so
-# the root `--all` does not reach them and each is checked from inside, where
-# cargo picks up firmware/.cargo/config.toml.
+# firmware/, fuzz/ and tools/tls-heap/ are workspaces of their own (see their
+# Cargo.toml), so the root `--all` does not reach them and each is checked from
+# inside, where cargo picks up firmware/.cargo/config.toml.
 fmt:
     cargo fmt --all --check
     cd firmware && cargo fmt --all --check
     cd fuzz && cargo fmt --all --check
+    cd tools/tls-heap && cargo fmt --check
 
 # Known advisories, licences and dependency sources, against the policy in
 # deny.toml. Every workspace: the dependencies that ship are all in
@@ -42,6 +43,7 @@ deny: vendor
     cargo deny --manifest-path Cargo.toml check --config deny.toml
     cargo deny --manifest-path firmware/Cargo.toml check --config deny.toml
     cargo deny --manifest-path fuzz/Cargo.toml check --config deny.toml
+    cargo deny --manifest-path tools/tls-heap/Cargo.toml check --config deny.toml
 
 # The bench scripts flash the box, record hours-long runs and parse the
 # firmware's output, and no compiler checks them.
@@ -250,14 +252,23 @@ teddycloud-test:
     TEDDIEBOX_TEDDYCLOUD_DIR="{{justfile_directory()}}/target/teddycloud" cargo run -q -p teddycloud-probe --bin teddycloud-prepare
     TEDDIEBOX_TEDDYCLOUD_DIR="{{justfile_directory()}}/target/teddycloud" cargo test -p teddycloud-probe -- --ignored
 
+# Not a gate either, for the same reason. It needs Docker, which runs the
+# tool under QEMU as 32-bit ARM Linux; see scripts/tls-heap.sh.
+
+# how much heap mbedtls needs on the box, against a local teddyCloud
+tls-heap boots="20": vendor
+    TEDDIEBOX_TEDDYCLOUD_DIR="{{justfile_directory()}}/target/teddycloud" cargo run -q -p teddycloud-probe --bin teddycloud-prepare
+    ./scripts/tls-heap.sh {{boots}}
+
 # format the tree rather than checking it
 #
 # Every workspace, like `fmt`: formatting only the root would leave
-# `just check` failing on firmware/ or fuzz/.
+# `just check` failing on the others.
 fix:
     cargo fmt --all
     cd firmware && cargo fmt --all
     cd fuzz && cargo fmt --all
+    cd tools/tls-heap && cargo fmt
 
 # Not a CI gate: there is no agreed complexity budget to fail a build against,
 # so this stays a feedback tool, not an enforced one. Per-file complexity

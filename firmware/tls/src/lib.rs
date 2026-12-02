@@ -2,8 +2,9 @@
 //! The box's TLS client: the one handshake it offers teddyCloud, and what it
 //! keeps from one connection to the next.
 //!
-//! The firmware puts it on the network and the crypto hardware
-//! (`firmware/src/tls.rs`); nothing here depends on either.
+//! The firmware runs this over `embassy-net` (`firmware/src/tls.rs`), and
+//! `tools/tls-heap` over a host socket to measure mbedtls's heap use. Both run
+//! the same code, so the measured sequence of allocations is the box's.
 
 use core::cell::{Cell, RefCell};
 use core::ffi::CStr;
