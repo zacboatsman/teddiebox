@@ -36,8 +36,6 @@ pub fn parse_etag(value: &str) -> Option<ETag> {
 #[derive(Debug, Clone)]
 pub struct ContentRequest<'a> {
     pub uid: [u8; 8],
-    /// Which content route to ask.
-    pub route: Route,
     /// Echoed back as `If-None-Match` on a fresh request, or as `If-Range`
     /// when resuming.
     pub etag: Option<&'a ETag>,
@@ -47,12 +45,14 @@ pub struct ContentRequest<'a> {
     pub from: Option<u32>,
     /// The tag's own memory, sent as `Authorization: BD <64 hex>`.
     ///
-    /// teddyCloud does not check this itself. It forwards it to the Tonies
-    /// cloud when it does not already have the content, and the cloud
-    /// accepts or rejects it. Without it, a figure the server does not have
-    /// gets a `403`.
+    /// Also chooses the route. With a token the request goes to `/v2`, the
+    /// stock box's route, which teddyCloud serves only to requests with this
+    /// header (`handleCloudContentV2` in its `handler_cloud.c`). teddyCloud
+    /// does not check the token itself: it forwards it to the Tonies cloud
+    /// for content it does not have, and the cloud accepts or rejects it.
     ///
-    /// `None` for content the server already has, which needs no token.
+    /// Without a token the request goes to `/v1`, which ignores tokens, so it
+    /// serves only content the server already has.
     pub auth: Option<&'a [u8; TOKEN_BYTES]>,
 }
 
@@ -62,35 +62,20 @@ pub struct ContentRequest<'a> {
 /// equals eight four-byte ICODE SLIX-L blocks.
 pub const TOKEN_BYTES: usize = 32;
 
-/// Which of teddyCloud's two content routes to ask.
-///
-/// [`Route::V2`] is the stock box's endpoint and the default. [`Route::V1`]
-/// exists because our teddyCloud server does not answer on `/v2`: it accepts
-/// the connection and then sends nothing until the client times out, with or
-/// without an `Authorization` header. `/v1` returns the file. teddyCloud's
-/// source sets `noPassword = TRUE` for `/v1`, which may be the difference;
-/// the hang is not understood, and this only works around it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Route {
-    V1,
-    #[default]
-    V2,
-}
-
-impl Route {
-    const fn path(self) -> &'static str {
-        match self {
-            Route::V1 => "/v1/content/",
-            Route::V2 => "/v2/content/",
-        }
+/// The content route for a request: see [`ContentRequest::auth`].
+const fn content_path(request: &ContentRequest<'_>) -> &'static str {
+    if request.auth.is_some() {
+        "/v2/content/"
+    } else {
+        "/v1/content/"
     }
 }
 
 /// Writes a GET for the content of `tag` into `out`.
 ///
-/// The path is `/v2/content/<ruid>` (or `/v1`, see [`Route`]): teddyCloud's
-/// route for boxes (`handleCloudContentV2` in its `handler_cloud.c`). Not
-/// `/content/`, which is its web admin API.
+/// The path is `/v2/content/<ruid>`, or `/v1` without a token (see
+/// [`ContentRequest::auth`]): teddyCloud's routes for boxes. Not `/content/`,
+/// which is its web admin API.
 ///
 /// `<ruid>` is the UID with its bytes reversed: teddyCloud byte-swaps it back
 /// (`bswap_64` in `handler_cloud.c`). Sending the UID unreversed would look
@@ -180,7 +165,7 @@ fn write_request(
 ) -> Result<usize, CloudError> {
     let mut buf = SliceWriter { out, used: 0 };
 
-    write!(buf, "GET {}", request.route.path()).map_err(|_| CloudError::RequestTooLong)?;
+    write!(buf, "GET {}", content_path(request)).map_err(|_| CloudError::RequestTooLong)?;
     // Lower case on purpose: see `the_identifier_is_written_in_lower_case`.
     for b in request.uid.iter().rev() {
         write!(buf, "{b:02x}").map_err(|_| CloudError::RequestTooLong)?;
@@ -249,16 +234,18 @@ mod tests {
     const UID_WITH_LEADING_ZERO_WHEN_REVERSED: [u8; 8] =
         [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x00];
 
-    /// A fresh, unconditional request for [`UID`] on the stock `/v2` route.
-    /// Tests change the fields they are about.
+    /// A figure's token.
+    const TOKEN: [u8; TOKEN_BYTES] = [0xAB; TOKEN_BYTES];
+
+    /// A fresh, unconditional request for [`UID`] with the figure's token, as
+    /// the box sends it. Tests change the fields they are about.
     fn base() -> ContentRequest<'static> {
         ContentRequest {
             uid: UID,
-            route: Route::V2,
             etag: None,
             server: "box.lan:8080",
             from: None,
-            auth: None,
+            auth: Some(&TOKEN),
         }
     }
 
@@ -288,10 +275,7 @@ mod tests {
     #[test]
     fn a_length_probe_asks_for_the_second_byte_and_nothing_else() {
         // Given
-        let request = ContentRequest {
-            route: Route::V1,
-            ..base()
-        };
+        let request = base();
 
         // When
         let text = probed(&request);
@@ -305,10 +289,7 @@ mod tests {
     #[test]
     fn a_length_probe_sends_no_conditional_header() {
         // Given
-        let request = ContentRequest {
-            route: Route::V1,
-            ..base()
-        };
+        let request = base();
 
         // When
         let text = probed(&request);
@@ -322,17 +303,14 @@ mod tests {
     #[test]
     fn a_length_probe_names_the_same_file_a_fetch_would() {
         // Given
-        let request = ContentRequest {
-            route: Route::V1,
-            ..base()
-        };
+        let request = base();
 
         // When
         let text = probed(&request);
 
         // Then
         assert!(
-            text.starts_with("GET /v1/content/0807060504030201 HTTP/1.1\r\n"),
+            text.starts_with("GET /v2/content/0807060504030201 HTTP/1.1\r\n"),
             "got: {text}"
         );
     }
@@ -342,12 +320,7 @@ mod tests {
     #[test]
     fn a_length_probe_carries_the_tag_token_when_there_is_one() {
         // Given
-        let token = [0xABu8; TOKEN_BYTES];
-        let request = ContentRequest {
-            route: Route::V1,
-            auth: Some(&token),
-            ..base()
-        };
+        let request = base();
 
         // When
         let text = probed(&request);
@@ -357,7 +330,7 @@ mod tests {
     }
 
     #[test]
-    fn the_route_is_the_box_facing_v2_content_endpoint() {
+    fn a_request_with_a_token_goes_to_the_box_facing_v2_content_endpoint() {
         // Given
         let request = base();
 
@@ -573,13 +546,12 @@ mod tests {
         assert!(text.contains("Range: bytes=0-\r\n"), "got: {text}");
     }
 
-    /// `/v1` works around a teddyCloud that hangs on `/v2` (see [`Route`]).
-    /// The default stays `/v2`, the stock box's endpoint.
+    /// teddyCloud's `/v2` answers nothing to a request without a token.
     #[test]
-    fn the_v1_route_is_written_when_it_is_asked_for() {
+    fn a_request_without_a_token_goes_to_v1() {
         // Given
         let request = ContentRequest {
-            route: Route::V1,
+            auth: None,
             ..base()
         };
 
@@ -592,22 +564,6 @@ mod tests {
             "wrote: {}",
             text.lines().next().unwrap_or("")
         );
-    }
-
-    /// The default route is `/v2`.
-    #[test]
-    fn the_default_route_is_still_v2() {
-        // Given
-        let request = ContentRequest {
-            route: Route::default(),
-            ..base()
-        };
-
-        // When
-        let text = rendered(&request);
-
-        // Then
-        assert!(text.starts_with("GET /v2/content/"), "wrote: {text}");
     }
 
     /// This header lets teddyCloud fetch a figure it does not have: it
@@ -624,7 +580,6 @@ mod tests {
             0xCC, 0xDD, 0xEE, 0xFF,
         ];
         let request = ContentRequest {
-            route: Route::V1,
             auth: Some(&token),
             ..base()
         };
@@ -646,7 +601,7 @@ mod tests {
     fn no_token_means_no_authorization_header() {
         // Given
         let request = ContentRequest {
-            route: Route::V1,
+            auth: None,
             ..base()
         };
 

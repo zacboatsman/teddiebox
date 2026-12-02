@@ -85,7 +85,6 @@ impl embedded_io_async::Write for Fake {
 fn request(from: Option<u32>) -> ContentRequest<'static> {
     ContentRequest {
         uid: UID,
-        route: teddiebox_cloud::Route::V2,
         auth: None,
         etag: None,
         server: "box.lan:8080",
