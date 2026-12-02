@@ -18,7 +18,12 @@ rustflags = [
 [unstable]
 build-std = ["core", "alloc"]
 
+[env]
 # Where `esp-bootloader-esp-idf` reads the partition table. The stock
 # bootloader is built for 0x9000, and partitions.csv puts the table there.
-[env]
 ESP_BOOTLOADER_ESP_IDF_CONFIG_PARTITION_TABLE_OFFSET = "0x9000"
+# Lookup tables and fixed-size constants stay in flash, read through the
+# cache like the code that uses them. In RAM, esp-hal's default, they take
+# 13 KB from the stack. Nothing reads them with the cache off: esp-storage
+# runs every flash operation in a critical section, through ROM routines.
+ESP_HAL_CONFIG_PLACE_SWITCH_TABLES_IN_RAM = "false"
