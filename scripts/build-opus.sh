@@ -57,6 +57,13 @@ esac
 build=$(mktemp -d)
 trap 'rm -rf "$build"' EXIT
 
+# The decoder's assertions name their source file, and the source directory
+# is wherever it was unpacked (under Nix, a randomly named build directory).
+# Mapped to a fixed name, the library is the same wherever it is built.
+# Through CFLAGS rather than CMAKE_C_FLAGS, which would replace the device
+# toolchain file's flags instead of adding to them.
+export CFLAGS="${CFLAGS:-} -ffile-prefix-map=$src=libopus"
+
 cmake -S "$src" -B "$build" "${flags[@]}"
 cmake --build "$build" --parallel
 cmake --install "$build"
