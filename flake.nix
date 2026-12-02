@@ -151,6 +151,38 @@
           extraInputs = [ xtensaGcc ];
         };
 
+        # The most bytes libopus's run-time arrays hold while the firmware
+        # decodes, as resolutions for scripts/stack-depth.py: a host libopus
+        # that counts them runs scripts/opus-stack.c.
+        opusStackRecipe = pkgs.lib.fileset.toSource {
+          root = ./scripts;
+          fileset = pkgs.lib.fileset.unions [
+            ./scripts/opus-stack.c
+            ./scripts/opus-stack.h
+          ];
+        };
+
+        opusStack = pkgs.stdenv.mkDerivation {
+          pname = "opus-stack";
+          inherit (pkgs.libopus) version src;
+          nativeBuildInputs = [ pkgs.cmake pkgs.ninja ];
+          dontUseCmakeConfigure = true;
+          postPatch = ''
+            substituteInPlace celt/stack_alloc.h --replace-fail \
+              '#define ALLOC(var, size, type) type var[size]' \
+              '#define ALLOC(var, size, type) OPUS_STACK_ALLOC(var, size, type)'
+          '';
+          buildPhase = ''
+            CFLAGS="-include ${opusStackRecipe}/opus-stack.h" \
+              bash ${opusRecipe}/build-opus.sh "$PWD" "$PWD/counting"
+            $CC -O2 -I counting/include/opus ${opusStackRecipe}/opus-stack.c \
+              counting/lib/libopus.a -lm -o opus-stack
+            ./opus-stack > $out
+          '';
+          dontInstall = true;
+          dontFixup = true;
+        };
+
         # The chip's mask ROM with its symbols. The firmware calls into it,
         # and scripts/stack-depth.py follows those calls.
         romElf = pkgs.runCommand "esp32s3-rom-elf" {
@@ -172,7 +204,7 @@
       in
       {
         packages = {
-          inherit opusHost opusDevice romElf xtensaGcc;
+          inherit opusHost opusDevice opusStack romElf xtensaGcc;
 
           # What evaluating this flake reads but no package refers to: the
           # flake inputs, and the esp-idf checkout nixpkgs-esp-dev reads its
