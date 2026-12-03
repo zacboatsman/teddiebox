@@ -46,8 +46,8 @@ teddiebox remembers the position of every story, also across power-off.
   forward, the smaller one back.
 - **Slap the side** of the box: left side forward, right side back, as on a
   stock box. `tap_forward = right` swaps the sides; `tilt_and_tap = no` turns
-  slaps off. For two seconds after headphones go in or come out, slaps do
-  nothing: the plug jolts the box.
+  slaps off. Slaps only work while a story plays, and not for two seconds
+  after headphones go in or come out: the plug jolts the box.
 
 As on a stock box, forward from the last chapter starts the first. Back starts
 the chapter again; within ten seconds of the last skip or of the story

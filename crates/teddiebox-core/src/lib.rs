@@ -502,13 +502,14 @@ impl Core {
         true
     }
 
-    /// Returns `false` if slaps are off, or the slap came just after a
-    /// headphone change: nothing changed.
+    /// Returns `false` if slaps are off, no story is playing, or the slap
+    /// came just after a headphone change: nothing changed.
     fn handle_slap(&mut self, side: Side, at: Millis, actions: &mut Actions) -> bool {
+        let playing = self.playback.kind() == PlaybackKind::Playing;
         let jolted = self
             .headphones_changed
             .is_some_and(|changed| at < changed + HEADPHONE_SLAP_GUARD_MS);
-        if !self.tilt_and_tap.enabled || jolted {
+        if !self.tilt_and_tap.enabled || !playing || jolted {
             return false;
         }
         let _ = actions.push(if side == self.tilt_and_tap.forward {
@@ -675,6 +676,13 @@ mod tests {
             },
             ..CoreConfig::default()
         })
+    }
+
+    /// A core playing a story, placed at boot.
+    fn playing() -> Core {
+        let mut c = core();
+        c.handle(Event::TagPresent(TAG), &Index);
+        c
     }
 
     fn contains(actions: &Actions, wanted: Action) -> bool {
@@ -1436,7 +1444,7 @@ mod tests {
     #[test]
     fn a_slap_on_the_left_goes_to_the_next_chapter() {
         // Given
-        let mut c = core();
+        let mut c = playing();
 
         // When
         let actions = c.handle(Event::Slap(Side::Left, 0), &Index);
@@ -1445,10 +1453,23 @@ mod tests {
         assert!(contains(&actions, Action::NextTrack));
     }
 
+    /// Stock firmware acts on a slap only while a story plays.
+    #[test]
+    fn a_slap_with_nothing_playing_does_nothing() {
+        // Given
+        let mut c = core();
+
+        // When
+        let actions = c.handle(Event::Slap(Side::Left, 0), &Index);
+
+        // Then
+        assert!(actions.is_empty(), "{actions:?}");
+    }
+
     #[test]
     fn slaps_do_nothing_with_tilt_and_tap_off() {
         // Given
-        let mut c = core();
+        let mut c = playing();
         c.note_tilt_and_tap(TiltAndTap {
             enabled: false,
             ..TiltAndTap::STOCK
@@ -1464,7 +1485,7 @@ mod tests {
     #[test]
     fn slaps_can_skip_forward_on_the_right_instead() {
         // Given
-        let mut c = core();
+        let mut c = playing();
         c.note_tilt_and_tap(TiltAndTap {
             forward: Side::Right,
             ..TiltAndTap::STOCK
@@ -1516,7 +1537,7 @@ mod tests {
     #[test]
     fn a_slap_within_two_seconds_of_a_headphone_change_is_ignored() {
         // Given
-        let mut c = core();
+        let mut c = playing();
         c.handle(Event::Headphones(true, 10_000), &Index);
 
         // When
@@ -1529,7 +1550,7 @@ mod tests {
     #[test]
     fn a_slap_two_seconds_after_a_headphone_change_skips() {
         // Given
-        let mut c = core();
+        let mut c = playing();
         c.handle(Event::Headphones(false, 10_000), &Index);
 
         // When
@@ -1542,10 +1563,10 @@ mod tests {
     #[test]
     fn a_slap_on_the_right_skips_backward() {
         // Given
-        let mut c = core();
+        let mut c = playing();
 
         // When
-        let actions = c.handle(Event::Slap(Side::Right, 0), &Index);
+        let actions = c.handle(Event::Slap(Side::Right, 60_000), &Index);
 
         // Then
         assert!(contains(&actions, Action::RestartChapter), "{actions:?}");
@@ -1672,7 +1693,7 @@ mod tests {
     #[test]
     fn any_skip_counts_for_the_ten_seconds() {
         // Given
-        let mut c = core();
+        let mut c = playing();
         c.handle(Event::Slap(Side::Left, 60_000), &Index);
 
         // When
