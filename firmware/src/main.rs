@@ -5,6 +5,7 @@ mod audio;
 mod battery;
 mod codec;
 mod commands;
+mod crash;
 mod flash;
 mod heap;
 mod i2c_bus;
@@ -38,7 +39,6 @@ use teddiebox_config::{Config, Settings};
 use teddiebox_console::{MAX_PASSPHRASE, MAX_SSID};
 use teddiebox_core::heapless::String;
 
-use esp_backtrace as _;
 use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcConfig, Attenuation};
 use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
 use esp_hal::i2c::master::{Config as I2cConfig, I2c};
@@ -57,6 +57,7 @@ use esp_hal::timer::timg::TimerGroup;
 use esp_hal::uart::{Config as UartConfig, UartRx};
 use teddiebox_board::{self as board, Gates, Rail};
 use teddiebox_console::CommandWatch;
+use teddiebox_core::crash::FaultBlink;
 use teddiebox_core::cue::Cue;
 use teddiebox_core::pipe::Pipe;
 use teddiebox_core::place::PendingPlace;
@@ -134,10 +135,10 @@ fn reboot_to_download(board: &mut BoardPins, gates: &mut Gates) -> ! {
 /// strapping pin, so the firmware can ask for download mode on the next
 /// reset, without shorting J100 (see HARDWARE.md) or a power cycle.
 ///
-/// Shared by `reboot_to_download`, which powers the rails down first, and
-/// `custom_halt` below, which cannot: the box is already crashed, its state
-/// unknown, and the power-down sequence itself touches hardware.
-fn request_download_mode_and_reset() -> ! {
+/// Shared by `reboot_to_download`, which powers the rails down first, and the
+/// panic handler in `crash`, which cannot: the box is already crashed, its
+/// state unknown, and the power-down sequence itself touches hardware.
+pub(crate) fn request_download_mode_and_reset() -> ! {
     // GPIO19 is the chip's USB D- line, and esp-hal disables the USB pads when
     // it becomes the red LED output. `USB_DEVICE.conf0()` survives a software
     // reset, and download mode starts USB Serial/JTAG as well as UART0
@@ -155,20 +156,6 @@ fn request_download_mode_and_reset() -> ! {
         .modify(|_, w| w.force_download_boot().set_bit());
 
     esp_hal::system::software_reset()
-}
-
-/// Called by `esp-backtrace` (the `custom-halt` feature) once it has
-/// printed the panic message and backtrace, in place of its default
-/// `loop {}`.
-///
-/// A panicked box looks identical to a hung one from the console, and both
-/// need a physical recovery (see HARDWARE.md) unless something puts the box
-/// into download mode on its own. This does: the same request that `dl`
-/// makes, so a panic during bring-up or playback still leaves the box
-/// flashable without opening it.
-#[unsafe(no_mangle)]
-extern "Rust" fn custom_halt() -> ! {
-    request_download_mode_and_reset()
 }
 
 /// What the reducer last decided the LED should say.
@@ -1843,6 +1830,7 @@ async fn mount_card_if_needed(
     match storage::Mounted::open(spi, cs, esp_hal::delay::Delay::new()) {
         Ok(mounted) => {
             read_configuration_once(&mounted, configured);
+            crash::write_pending(&mounted);
             CARD_MOUNTED.store(true, Ordering::Relaxed);
             *card = Some(mounted);
             false
@@ -2828,8 +2816,37 @@ async fn refuse_to_start_on_an_empty_pack(
     }
 }
 
-/// Stock firmware's refusal: orange, on and
-/// off every 250 ms, for five seconds.
+/// After a release image's panic, shows the fault and sleeps instead of
+/// starting, as stock firmware does after one: see [`FaultBlink`]. The crash
+/// record stays kept, and the next boot, woken by an ear or the charger, starts
+/// and writes it to the card.
+async fn rest_after_a_fault(
+    board: &mut BoardPins<'_>,
+    gates: &mut Gates,
+    rgb: Option<&led::Rgb<'_>>,
+    lpwr: &mut Option<LPWR<'static>>,
+) {
+    if !crash::take_fault() {
+        return;
+    }
+    esp_println::println!("teddiebox: the last run stopped on a fault — resting");
+    if let Some(rgb) = rgb {
+        for _ in 0..FaultBlink::TIMES {
+            for colour in [board::Colour::Red, board::Colour::Off] {
+                if let Ok(shown) = gates.led(colour) {
+                    rgb.apply(&shown, FaultBlink::LEVEL);
+                }
+                Timer::after(Duration::from_millis(u64::from(FaultBlink::HALF_PERIOD_MS))).await;
+            }
+        }
+    }
+    go_dark(board, gates, rgb).await;
+    if let Err(reason) = sleep_now(lpwr).await {
+        esp_println::println!("teddiebox: sleep not armed — {reason}, carrying on awake");
+    }
+}
+
+/// Stock firmware's refusal: orange, on and off every 250 ms, for five seconds.
 async fn blink_refusal(gates: &mut Gates, rgb: Option<&led::Rgb<'_>>) {
     let Some(rgb) = rgb else {
         return;
@@ -3009,6 +3026,7 @@ async fn main(spawner: Spawner) {
     stack::paint();
     esp_println::println!("teddiebox: stack painted");
     esp_println::println!("teddiebox: version {}", env!("TEDDIEBOX_VERSION"));
+    crash::report_at_boot();
 
     // Only the radio stack (esp-radio and TLS) allocates; libopus must not
     // (it panics instead of allocating). See `heap` for its two heaps.
@@ -3165,6 +3183,7 @@ async fn main(spawner: Spawner) {
         since: Instant::now(),
     };
 
+    rest_after_a_fault(&mut board, &mut gates, rgb.as_ref(), &mut lpwr).await;
     refuse_to_start_on_an_empty_pack(&mut board, &mut gates, rgb.as_ref(), &mut lpwr).await;
 
     loop {

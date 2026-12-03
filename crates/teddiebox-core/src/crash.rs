@@ -22,6 +22,25 @@ pub const FILE_BYTES: usize = 80;
 /// return addresses, the addresses, and the file.
 pub const WORDS: usize = 4 + BACKTRACE + FILE_BYTES / 4;
 
+/// The word that, in memory kept through a reset and deep sleep, says a
+/// release image panicked, so the next boot rests instead of starting. An
+/// exact word, for the reason [`crate::power::PACK_EMPTY_LATCHED`] is one.
+pub const FAULT_LATCHED: u32 = 0x4641_554C;
+
+/// How a box shows that it stopped on a fault, before it sleeps, as stock
+/// firmware does: red `0x900000` for 500 ms and off for 500 ms, twenty times,
+/// then sleep until woken.
+pub struct FaultBlink;
+
+impl FaultBlink {
+    /// Times the light goes on.
+    pub const TIMES: u32 = 20;
+    /// How long it stays on, and then off, in milliseconds.
+    pub const HALF_PERIOD_MS: u32 = 500;
+    /// The red channel's level, out of 255.
+    pub const LEVEL: u8 = 0x90;
+}
+
 /// Why the box crashed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cause {
@@ -168,6 +187,26 @@ mod tests {
         let mut out = String::new();
         record.write_text(&mut out).unwrap();
         out
+    }
+
+    /// Given a release image that stopped on a fault, when it rests, then it
+    /// blinks as stock does: red `0x900000`, 500 ms on and 500 ms off, twenty
+    /// times, twenty seconds in all.
+    #[test]
+    fn a_fault_blinks_red_as_stock_does_for_twenty_seconds() {
+        assert_eq!(FaultBlink::TIMES, 20);
+        assert_eq!(FaultBlink::HALF_PERIOD_MS, 500);
+        assert_eq!(FaultBlink::LEVEL, 0x90);
+        assert_eq!(FaultBlink::TIMES * 2 * FaultBlink::HALF_PERIOD_MS, 20_000);
+    }
+
+    /// Given the fault latch's word, then it is neither the crash record's
+    /// marker nor the battery latch, so no other kept word is read as it.
+    #[test]
+    fn the_fault_latch_is_a_word_of_its_own() {
+        assert_eq!(FAULT_LATCHED, 0x4641_554C);
+        assert_ne!(FAULT_LATCHED, MARKER);
+        assert_ne!(FAULT_LATCHED, crate::power::PACK_EMPTY_LATCHED);
     }
 
     #[test]

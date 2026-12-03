@@ -105,6 +105,9 @@ The light is steady. As on a stock box, a change shows at full brightness for
 three seconds; green and cyan then fade to `led_brightness`, and warnings stay
 fully lit.
 
+If the firmware stops on a fault, the box restarts and, as a stock box does,
+blinks red for twenty seconds and sleeps. Press an ear to start it again.
+
 ## Missing compared to stock
 
 - **Telemetry.** Stock reports events to teddyCloud: figure placed or lifted,
