@@ -162,8 +162,8 @@ pub struct Core {
     playback: Playback,
     charging: bool,
     ear_down: [Option<Millis>; 2],
-    /// Set when a press has already been used (for a chapter skip or a
-    /// volume step), so the release that follows does nothing.
+    /// Set when a hold has already skipped a chapter, so the release that
+    /// follows does nothing.
     ear_spent: [bool; 2],
     led: LedState,
     last_activity: Millis,
@@ -235,9 +235,6 @@ impl Core {
 
     /// Steps the volume for one ear and asks for its cue, or asks for the
     /// limit cue if the volume is already at its end.
-    ///
-    /// Called from both the press and the release (depending on whether
-    /// skipping is on), so both behave the same at the limit.
     fn step_volume(&mut self, ear: Ear, actions: &mut Actions) {
         let output = self.output;
         let model = &mut self.volumes[output as usize];
@@ -264,9 +261,8 @@ impl Core {
 
     /// Sets whether holding an ear skips a chapter (a setting on the card).
     ///
-    /// When holding can skip, a press must wait until release to know it was
-    /// a tap. When skipping is off, the volume changes on the press, like a
-    /// stock box.
+    /// Either way the volume changes when the ear is released, as on a stock
+    /// box.
     pub fn note_ears_skip(&mut self, skips: bool) {
         self.ears_skip = skips;
     }
@@ -345,7 +341,7 @@ impl Core {
                 }
             }
 
-            Event::EarDown(ear, at) => self.handle_ear_down(ear, at, actions),
+            Event::EarDown(ear, at) => self.handle_ear_down(ear, at),
             // A hold skips a chapter while the ear is still down. Only one
             // skip per press, however long the ear is held.
             Event::EarHeld(ear, _) => return self.handle_ear_held(ear, actions),
@@ -396,20 +392,17 @@ impl Core {
         true
     }
 
-    fn handle_ear_down(&mut self, ear: Ear, at: Millis, actions: &mut Actions) {
+    fn handle_ear_down(&mut self, ear: Ear, at: Millis) {
         self.ear_down[ear as usize] = Some(at);
-        // With skipping off, the press changes the volume right away and
-        // the release does nothing, so one press is one step.
-        self.ear_spent[ear as usize] = !self.ears_skip;
-        if !self.ears_skip {
-            self.step_volume(ear, actions);
-        }
+        self.ear_spent[ear as usize] = false;
     }
 
-    /// Returns `false` if the ear was already released or already used —
-    /// nothing changed, so the caller should not refresh the LED either.
+    /// Returns `false` if skipping is off, or the ear was already released or
+    /// already used — nothing changed, so the caller should not refresh the
+    /// LED either.
     fn handle_ear_held(&mut self, ear: Ear, actions: &mut Actions) -> bool {
-        if self.ear_down[ear as usize].is_none() || self.ear_spent[ear as usize] {
+        if !self.ears_skip || self.ear_down[ear as usize].is_none() || self.ear_spent[ear as usize]
+        {
             return false;
         }
         self.ear_spent[ear as usize] = true;
@@ -638,17 +631,38 @@ mod tests {
         assert!(c.volume() < before);
     }
 
-    /// With skipping off, a press cannot be a skip, so there is no reason to
-    /// wait for the release.
+    /// A stock box changes the volume when the ear is released, not when it
+    /// is pressed.
     #[test]
-    fn with_skipping_off_a_press_changes_the_volume_at_once() {
+    fn with_skipping_off_a_press_leaves_the_volume() {
+        // Given
+        let mut c = core();
+        c.note_ears_skip(false);
+        let before = c.volume();
+
+        // When
+        let actions = c.handle(Event::EarDown(Ear::Larger, 0), &Index);
+
+        // Then
+        assert_eq!(c.volume(), before);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::SetVolume { .. })),
+            "{actions:?}"
+        );
+    }
+
+    #[test]
+    fn with_skipping_off_the_release_changes_the_volume() {
         // Given
         let mut c = core();
         c.note_ears_skip(false);
         assert_eq!(c.volume(), Volume(2));
+        c.handle(Event::EarDown(Ear::Larger, 0), &Index);
 
         // When
-        let actions = c.handle(Event::EarDown(Ear::Larger, 0), &Index);
+        let actions = c.handle(Event::EarUp(Ear::Larger, 100), &Index);
 
         // Then
         assert_eq!(c.volume(), Volume(3));
@@ -662,19 +676,19 @@ mod tests {
     }
 
     #[test]
-    fn with_skipping_off_the_release_does_nothing_more() {
+    fn with_skipping_off_a_hold_skips_nothing_and_its_release_changes_the_volume() {
         // Given
         let mut c = core();
         c.note_ears_skip(false);
         c.handle(Event::EarDown(Ear::Larger, 0), &Index);
-        let stepped = c.volume();
 
         // When
-        let actions = c.handle(Event::EarUp(Ear::Larger, 100), &Index);
+        let held = c.handle(Event::EarHeld(Ear::Larger, 600), &Index);
+        c.handle(Event::EarUp(Ear::Larger, 2_000), &Index);
 
         // Then
-        assert!(actions.is_empty(), "{actions:?}");
-        assert_eq!(c.volume(), stepped, "one press, one step");
+        assert!(!contains(&held, Action::NextTrack), "{held:?}");
+        assert_eq!(c.volume(), Volume(3));
     }
 
     /// With skipping on, a press might become a hold, so the volume waits for
@@ -699,16 +713,17 @@ mod tests {
     }
 
     #[test]
-    fn with_skipping_off_a_press_at_the_ceiling_plays_the_limit_cue() {
+    fn with_skipping_off_a_release_at_the_ceiling_plays_the_limit_cue() {
         // Given
         let mut c = core();
         c.note_ears_skip(false);
         for i in 0..10 {
             tap(&mut c, Ear::Larger, i * 200);
         }
+        c.handle(Event::EarDown(Ear::Larger, 5_000), &Index);
 
         // When
-        let actions = c.handle(Event::EarDown(Ear::Larger, 5_000), &Index);
+        let actions = c.handle(Event::EarUp(Ear::Larger, 5_100), &Index);
 
         // Then
         assert!(contains(&actions, Action::PlayCue(Cue::VolumeLimit)));

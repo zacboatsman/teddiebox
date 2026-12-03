@@ -12,7 +12,7 @@ use esp_hal::gpio::Input;
 use teddiebox_core::input::{self, Debounced, Edge};
 use teddiebox_core::{Ear, Event};
 
-use crate::{ears_skip, park_task, PARKED};
+use crate::{park_task, PARKED};
 
 /// Input events (ear presses and slaps) waiting for the reducer.
 ///
@@ -126,15 +126,8 @@ pub(crate) async fn ear(which: Ear, name: &'static str, mut pin: Input<'static>)
                     .is_err()
                 {
                     held = true;
-                    // With `ears_skip = no` the ears only change the volume.
-                    // The hold is still printed but not sent to the reducer,
-                    // and the release changes the volume like any press.
-                    if ears_skip() {
-                        esp_println::println!("teddiebox: {name} held");
-                        send_input(Event::EarHeld(which, Instant::now().as_millis()));
-                    } else {
-                        esp_println::println!("teddiebox: {name} held — ears_skip is off");
-                    }
+                    esp_println::println!("teddiebox: {name} held");
+                    send_input(Event::EarHeld(which, Instant::now().as_millis()));
                     continue;
                 }
             } else {
