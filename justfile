@@ -123,7 +123,7 @@ link:
     ./scripts/xtensa-link-check.sh
 
 # Both image recipes end in scripts/check-budget.sh: the stack region against
-# the deepest use measured on the box, and the image against its OTA slot.
+# the deepest the stack can go, and the image against its OTA slot.
 # They build to the same path, so each checks its own image straight after
 # building it.
 
