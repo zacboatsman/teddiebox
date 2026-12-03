@@ -43,7 +43,13 @@ pub trait OpusDecode {
 }
 
 /// True for the two Opus stream-header packets, which carry ASCII magic that
-/// no audio frame realistically begins with.
+/// no audio frame realistically begins with. How far a seek moves the story:
+/// stock firmware's 40 KB, in pages.
+pub const SEEK_PAGES: u32 = 10;
+
+/// The earliest page a rewind goes back to.
+const REWIND_FLOOR: u32 = 3;
+
 fn is_opus_header(packet: &[u8]) -> bool {
     packet.starts_with(b"OpusHead") || packet.starts_with(b"OpusTags")
 }
@@ -136,6 +142,26 @@ impl<'b, S: PageSource, D: OpusDecode> TafDecoder<'b, S, D> {
     pub fn seek_to_page(&mut self, page: u32) -> Result<(), AudioError> {
         self.reader.seek_to_page(page)?;
         Ok(())
+    }
+
+    /// Moves [`SEEK_PAGES`] back, but not before page 3, stock firmware's
+    /// floor of 0x3000, and never forward. Returns the page now playing.
+    pub fn rewind(&mut self) -> Result<u32, AudioError> {
+        let page = self.page();
+        let back = page.saturating_sub(SEEK_PAGES).max(REWIND_FLOOR).min(page);
+        self.seek_to_page(back)?;
+        Ok(back)
+    }
+
+    /// Moves [`SEEK_PAGES`] on, as stock firmware does. Returns the page now
+    /// playing, or `None`, without moving, when the story ends sooner.
+    pub fn fast_forward(&mut self) -> Result<Option<u32>, AudioError> {
+        let on = self.page() + SEEK_PAGES;
+        match self.reader.seek_to_page(on) {
+            Ok(()) => Ok(Some(on)),
+            Err(TafError::PageOutOfRange) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Skips forward to the start of the following chapter, and from the last
@@ -314,6 +340,82 @@ mod tests {
 
         // Then
         assert_eq!(dec.chapter(), 2);
+    }
+
+    #[test]
+    fn rewinding_goes_back_ten_pages() {
+        // Given: `sine.taf` has audio on pages 1 to 14
+        let mut buffers = TafBuffers::new();
+        let mut dec = open(FIXTURE, Recorder::default(), &mut buffers);
+        dec.seek_to_page(14).unwrap();
+
+        // When
+        let page = dec.rewind();
+
+        // Then
+        assert_eq!(page, Ok(4));
+        assert_eq!(dec.page(), 4);
+    }
+
+    /// Stock firmware's floor, 0x3000.
+    #[test]
+    fn rewinding_stops_at_page_three() {
+        // Given
+        let mut buffers = TafBuffers::new();
+        let mut dec = open(FIXTURE, Recorder::default(), &mut buffers);
+        dec.seek_to_page(12).unwrap();
+
+        // When
+        let page = dec.rewind();
+
+        // Then
+        assert_eq!(page, Ok(3));
+    }
+
+    /// Stock would jump forward to page three here.
+    #[test]
+    fn rewinding_never_moves_forward() {
+        // Given
+        let mut buffers = TafBuffers::new();
+        let mut dec = open(FIXTURE, Recorder::default(), &mut buffers);
+        dec.seek_to_page(2).unwrap();
+
+        // When
+        let page = dec.rewind();
+
+        // Then
+        assert_eq!(page, Ok(2));
+    }
+
+    #[test]
+    fn fast_forwarding_goes_on_ten_pages() {
+        // Given
+        let mut buffers = TafBuffers::new();
+        let mut dec = open(FIXTURE, Recorder::default(), &mut buffers);
+        dec.seek_to_page(4).unwrap();
+
+        // When
+        let page = dec.fast_forward();
+
+        // Then
+        assert_eq!(page, Ok(Some(14)));
+        assert_eq!(dec.page(), 14);
+    }
+
+    /// As on stock, which only seeks within what it has.
+    #[test]
+    fn fast_forwarding_past_the_end_stays_put() {
+        // Given
+        let mut buffers = TafBuffers::new();
+        let mut dec = open(FIXTURE, Recorder::default(), &mut buffers);
+        dec.seek_to_page(5).unwrap();
+
+        // When
+        let page = dec.fast_forward();
+
+        // Then
+        assert_eq!(page, Ok(None));
+        assert_eq!(dec.page(), 5);
     }
 
     /// The firmware only holds a decoder, not a reader, so the decoder must
