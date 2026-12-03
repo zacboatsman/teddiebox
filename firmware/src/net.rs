@@ -86,6 +86,26 @@ impl From<WifiError> for Error {
     }
 }
 
+/// The driver's buffers, capped where its defaults let frames fill the C
+/// heap (`heap`) that mbedtls needs at the same time.
+///
+/// - Received: 8 dynamic buffers, against the default 32. TCP's receive
+///   window for a download, 8 KiB, is under 6 full segments, and the
+///   block-ack window, 6, must stay below the count. A frame with no buffer
+///   is dropped and sent again.
+/// - Sent: 8, against 32. The box sends little: requests, and TCP's
+///   acknowledgements.
+/// - The queues between the driver and the network stack, set although
+///   they are the defaults, so a newer esp-radio cannot change them unseen.
+fn controller_config() -> ControllerConfig {
+    ControllerConfig::default()
+        .with_dynamic_rx_buf_num(8)
+        .with_dynamic_tx_buf_num(8)
+        .with_rx_ba_win(6)
+        .with_rx_queue_size(5)
+        .with_tx_queue_size(3)
+}
+
 /// The Wi-Fi peripheral and the memory its network stack needs.
 ///
 /// Kept for the whole time the firmware runs. It only holds the socket
@@ -186,8 +206,7 @@ impl<'d, const SOCKETS: usize> Radio<'d, SOCKETS> {
     /// **No timeout here**; the caller decides how long to wait, as for
     /// [`Session::connect`].
     pub async fn scan(&mut self, out: &mut [AccessPointInfo]) -> Result<usize, Error> {
-        let mut controller =
-            WifiController::new(self.wifi.reborrow(), ControllerConfig::default())?;
+        let mut controller = WifiController::new(self.wifi.reborrow(), controller_config())?;
         // With the driver's default time per channel (10-20 ms), a scan
         // misses networks: four scans in a row found 7, 3, 6 and 8 access
         // points, and one missed a network right next to the box at -29 dBm.
@@ -263,8 +282,7 @@ impl<'d, const SOCKETS: usize> Radio<'d, SOCKETS> {
         // if the interface is busy.
         let interface = Interface::try_station().ok_or(Error::Busy)?;
 
-        let mut controller =
-            WifiController::new(self.wifi.reborrow(), ControllerConfig::default())?;
+        let mut controller = WifiController::new(self.wifi.reborrow(), controller_config())?;
         controller.set_config(&WifiConfig::Station(given.first))?;
 
         let (stack, runner) = embassy_net::new(
@@ -310,8 +328,7 @@ impl<'d, const SOCKETS: usize> Radio<'d, SOCKETS> {
 
         let interface = Interface::try_access_point().ok_or(Error::Busy)?;
 
-        let mut controller =
-            WifiController::new(self.wifi.reborrow(), ControllerConfig::default())?;
+        let mut controller = WifiController::new(self.wifi.reborrow(), controller_config())?;
         controller.set_config(&WifiConfig::AccessPoint(ap))?;
 
         let (stack, runner) = embassy_net::new(
