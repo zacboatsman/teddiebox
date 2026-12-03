@@ -1009,15 +1009,21 @@ fn a_fifo_interrupt_during_a_transmit_is_not_the_end_of_it() {
     finish(r);
 }
 
-/// READ SINGLE BLOCK for block 5, spelled out rather than built by the driver.
-const READ_BLOCK_5: [u8; 3] = [0x02, 0x20, 0x05];
+/// A Tonie's UID as the driver gives it out, most significant byte first.
+const UID: [u8; 8] = [0xE0, 0x04, 0x03, 0x50, 0x11, 0x22, 0x33, 0x44];
+
+/// READ SINGLE BLOCK for block 5 of [`UID`], spelled out rather than built by
+/// the driver: addressed, the UID least significant byte first.
+const READ_BLOCK_5: [u8; 11] = [
+    0x22, 0x20, 0x44, 0x33, 0x22, 0x11, 0x50, 0x03, 0x04, 0xE0, 0x05,
+];
 
 #[test]
 fn a_block_read_returns_the_four_data_bytes_in_wire_order() {
     // Given
     // flags, then four data bytes in an order that would catch a reversal.
     let response = [0x00u8, 0x11, 0x22, 0x33, 0x44];
-    let spi = transceive_transactions(&READ_BLOCK_5, [0x00, 0x30], 4, &response);
+    let spi = transceive_transactions(&READ_BLOCK_5, [0x00, 0xB0], 4, &response);
 
     let mut r = Trf7962a::new(
         SpiMock::new(&spi),
@@ -1026,7 +1032,7 @@ fn a_block_read_returns_the_four_data_bytes_in_wire_order() {
     );
 
     // When
-    let result = r.read_block(5);
+    let result = r.read_block(&UID, 5);
 
     // Then
     assert_eq!(
@@ -1042,7 +1048,7 @@ fn a_tag_error_on_a_block_read_is_reported_rather_than_returned_as_data() {
     // Given
     // ISO 15693-3 §7.4: bit 0 of the flags marks an error response, whose
     // payload is a one-byte error code rather than four bytes of data.
-    let spi = transceive_transactions(&READ_BLOCK_5, [0x00, 0x30], 1, &[0x01, 0x0F]);
+    let spi = transceive_transactions(&READ_BLOCK_5, [0x00, 0xB0], 1, &[0x01, 0x0F]);
 
     let mut r = Trf7962a::new(
         SpiMock::new(&spi),
@@ -1051,7 +1057,7 @@ fn a_tag_error_on_a_block_read_is_reported_rather_than_returned_as_data() {
     );
 
     // When
-    let result = r.read_block(5);
+    let result = r.read_block(&UID, 5);
 
     // Then
     assert_eq!(
@@ -1068,7 +1074,7 @@ fn a_short_block_response_is_rejected_rather_than_read_past() {
     // Two bytes: flags and one data byte instead of four. Reading past them
     // would return stale bytes as if they were tag memory.
     let response = [0x00u8, 0x11];
-    let spi = transceive_transactions(&READ_BLOCK_5, [0x00, 0x30], 1, &response);
+    let spi = transceive_transactions(&READ_BLOCK_5, [0x00, 0xB0], 1, &response);
 
     let mut r = Trf7962a::new(
         SpiMock::new(&spi),
@@ -1077,7 +1083,7 @@ fn a_short_block_response_is_rejected_rather_than_read_past() {
     );
 
     // When
-    let result = r.read_block(5);
+    let result = r.read_block(&UID, 5);
 
     // Then
     assert_eq!(result, Err(Error::BadResponse));
@@ -1087,7 +1093,7 @@ fn a_short_block_response_is_rejected_rather_than_read_past() {
 #[test]
 fn an_absent_block_response_is_a_timeout_not_a_read() {
     // Given
-    let spi = transmit_transactions(&READ_BLOCK_5, [0x00, 0x30]);
+    let spi = transmit_transactions(&READ_BLOCK_5, [0x00, 0xB0]);
 
     let mut r = Trf7962a::new(
         SpiMock::new(&spi),
@@ -1096,7 +1102,7 @@ fn an_absent_block_response_is_a_timeout_not_a_read() {
     );
 
     // When
-    let result = r.read_block(5);
+    let result = r.read_block(&UID, 5);
 
     // Then
     assert_eq!(result, Err(Error::Timeout));
@@ -1107,14 +1113,16 @@ fn an_absent_block_response_is_a_timeout_not_a_read() {
 fn reading_memory_issues_one_exchange_per_block_and_concatenates_in_order() {
     // Given
     let mut spi = transceive_transactions(
-        &[0x02, 0x20, 0x05],
-        [0x00, 0x30],
+        &READ_BLOCK_5,
+        [0x00, 0xB0],
         4,
         &[0x00, 0x11, 0x22, 0x33, 0x44],
     );
     spi.extend(transceive_transactions(
-        &[0x02, 0x20, 0x06],
-        [0x00, 0x30],
+        &[
+            0x22, 0x20, 0x44, 0x33, 0x22, 0x11, 0x50, 0x03, 0x04, 0xE0, 0x06,
+        ],
+        [0x00, 0xB0],
         4,
         &[0x00, 0x55, 0x66, 0x77, 0x88],
     ));
@@ -1132,7 +1140,7 @@ fn reading_memory_issues_one_exchange_per_block_and_concatenates_in_order() {
     let mut out = [0u8; 8];
 
     // When
-    r.read_memory(5, &mut out).unwrap();
+    r.read_memory(&UID, 5, &mut out).unwrap();
 
     // Then
     assert_eq!(
@@ -1150,7 +1158,7 @@ fn reading_memory_with_a_length_not_a_multiple_of_four_is_refused_before_any_bus
     let mut out = [0u8; 5];
 
     // When
-    let result = r.read_memory(0, &mut out);
+    let result = r.read_memory(&UID, 0, &mut out);
 
     // Then
     assert_eq!(result, Err(Error::BadLength));

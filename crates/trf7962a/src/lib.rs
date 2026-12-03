@@ -92,15 +92,15 @@ const TRANSMIT_HEADER: usize = 5;
 /// longer is refused.
 pub const MAX_REQUEST: usize = 12;
 
-/// Non-addressed request flags for a plain ISO 15693-3 command.
+/// Request flags for an ISO 15693-3 command addressed to one tag: high data
+/// rate, and the Address flag (bit 6 in ISO 15693-3 §7.3.1), so the tag's
+/// eight-byte UID follows the command code.
 ///
-/// ISO 15693-3 §7.3.1 puts the Address flag in bit 6; setting it would
-/// require sending the tag's eight-byte UID.
-///
-/// The same value as `slix::FLAGS` but a separate constant: READ SINGLE BLOCK
-/// is a standard ISO 15693-3 command, not one of NXP's custom commands, so
-/// its flags should not change if `slix` ever needs different ones.
-const FLAGS: u8 = 0x02;
+/// The same value as `slix::ADDRESSED_FLAGS` but a separate constant: READ
+/// SINGLE BLOCK is a standard ISO 15693-3 command, not one of NXP's custom
+/// commands, so its flags should not change if `slix` ever needs different
+/// ones.
+const ADDRESSED_FLAGS: u8 = 0x22;
 
 /// READ SINGLE BLOCK: ISO 15693-3's command code for reading four bytes of
 /// tag memory by block number.
@@ -568,15 +568,20 @@ where
         Ok(None)
     }
 
-    /// Reads one four-byte block of tag memory.
+    /// Reads one four-byte block of the memory of the tag with `uid`.
     ///
-    /// `[flags, 0x20, block]`, three bytes, non-addressed — see `FLAGS`. The
-    /// reply is `flags(1) + 4 data bytes`.
+    /// Addressed, as stock firmware reads it: `[flags, 0x20, UID, block]`,
+    /// eleven bytes, the UID least significant byte first — see
+    /// `ADDRESSED_FLAGS`. Only that tag answers. The reply is `flags(1) + 4
+    /// data bytes`.
     ///
     /// The four bytes are returned exactly as the tag sent them. Unlike the
-    /// UID in `inventory`, block data is not reversed.
-    pub fn read_block(&mut self, block: u8) -> Result<[u8; 4], Error<E>> {
-        let request = [FLAGS, CMD_READ_SINGLE_BLOCK, block];
+    /// UID, block data is not reversed.
+    pub fn read_block(&mut self, uid: &[u8; 8], block: u8) -> Result<[u8; 4], Error<E>> {
+        let mut request = [0u8; 11];
+        request[..2].copy_from_slice(&[ADDRESSED_FLAGS, CMD_READ_SINGLE_BLOCK]);
+        request[2..10].copy_from_slice(&uid_on_the_wire(uid));
+        request[10] = block;
         let mut buf = [0u8; MAX_RESPONSE];
         let n = self.transceive(&request, &mut buf)?;
         if n == 0 {
@@ -616,17 +621,30 @@ where
     /// the end all return `Error::Timeout`: this tag does not send the ISO
     /// 15693-3 §7.4 "block not available" error. So a missing or locked tag
     /// looks like one with no memory.
-    pub fn read_memory(&mut self, first: u8, out: &mut [u8]) -> Result<(), Error<E>> {
+    pub fn read_memory(
+        &mut self,
+        uid: &[u8; 8],
+        first: u8,
+        out: &mut [u8],
+    ) -> Result<(), Error<E>> {
         // Checked before any bus traffic, like `transceive`'s length check.
         if !out.len().is_multiple_of(4) {
             return Err(Error::BadLength);
         }
         for (i, chunk) in out.chunks_mut(4).enumerate() {
             let block = first.wrapping_add(i as u8);
-            chunk.copy_from_slice(&self.read_block(block)?);
+            chunk.copy_from_slice(&self.read_block(uid, block)?);
         }
         Ok(())
     }
+}
+
+/// A UID as the tag sends and is addressed by: least significant byte first,
+/// the reverse of how this driver gives it out.
+pub(crate) fn uid_on_the_wire(uid: &[u8; 8]) -> [u8; 8] {
+    let mut wire = *uid;
+    wire.reverse();
+    wire
 }
 
 #[cfg(test)]

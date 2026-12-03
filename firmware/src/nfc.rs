@@ -394,7 +394,8 @@ impl Reader {
         }
     }
 
-    /// Reads the tag's whole user memory, which is its cloud token.
+    /// Reads the whole user memory of the tag with `uid`, which is its cloud
+    /// token.
     ///
     /// Eight blocks of four bytes: 32, the length teddyCloud reads after
     /// `Authorization: BD `. All or nothing: a partial token would be wrong.
@@ -403,13 +404,22 @@ impl Reader {
     /// `slix` first, as for `mem`.
     ///
     /// **The result is a credential** and is not printed.
-    pub fn read_token(&mut self) -> Option<[u8; 32]> {
+    pub fn read_token(&mut self, uid: &[u8; 8]) -> Option<[u8; 32]> {
         let mut token = [0u8; 32];
-        for block in 0..8u8 {
-            let data = self.trf.read_block(block).ok()?;
-            token[block as usize * 4..][..4].copy_from_slice(&data);
-        }
+        self.trf.read_memory(uid, 0, &mut token).ok()?;
         Some(token)
+    }
+
+    /// The UID of a tag that is out of privacy mode, for the console's
+    /// commands that address it. Says so when none answers.
+    fn unlocked_uid(&mut self) -> Option<[u8; 8]> {
+        let uid = self.identify();
+        if uid.is_none() {
+            esp_println::println!(
+                "teddiebox: nfc no unlocked tag answers — unlock first with `pw` then `slix`"
+            );
+        }
+        uid
     }
 
     /// Test command: prints a tag's memory, one block at a time.
@@ -427,13 +437,16 @@ impl Reader {
     /// The printed bytes are a credential; do not paste them into bug
     /// reports.
     pub fn dump_memory(&mut self, first: u8, count: u8) {
+        let Some(uid) = self.unlocked_uid() else {
+            return;
+        };
         let mut whole = [0u8; 4 * MAX_MEMORY_BLOCKS as usize];
         let mut read = 0usize;
         let mut complete = true;
 
         for index in 0..count {
             let block = first.wrapping_add(index);
-            match self.trf.read_block(block) {
+            match self.trf.read_block(&uid, block) {
                 Ok(data) => {
                     esp_println::println!(
                         "teddiebox: nfc mem {:02X} {:02X}{:02X}{:02X}{:02X}",
@@ -649,7 +662,10 @@ async fn handle_console_request(reader: &mut Reader, request: u8) {
             let range = NFC_MEM_RANGE.load(Ordering::Relaxed);
             reader.dump_memory((range >> 8) as u8, range as u8);
         }
-        NFC_READ_TOKEN => match reader.read_token() {
+        NFC_READ_TOKEN => match reader
+            .unlocked_uid()
+            .and_then(|uid| reader.read_token(&uid))
+        {
             Some(token) => {
                 critical_section::with(|cs| *TAG_TOKEN.borrow_ref_mut(cs) = Some(token));
                 // The length, never the value.
@@ -658,9 +674,7 @@ async fn handle_console_request(reader: &mut Reader, request: u8) {
                     token.len()
                 );
             }
-            None => esp_println::println!(
-                "teddiebox: nfc token unreadable — unlock first with `pw` then `slix`"
-            ),
+            None => esp_println::println!("teddiebox: nfc token unreadable"),
         },
         _ => {}
     }
@@ -759,7 +773,7 @@ fn poll_plate(reader: &mut Reader, poll: &mut PlatePoll) {
             // Read the token now: it is only readable while the figure is
             // on the box and unlocked, and teddyCloud needs it to fetch
             // the story from the cloud.
-            let token = reader.read_token();
+            let token = reader.read_token(&tag.0);
             PLATE_TAG.signal(Seen::Figure { uid: tag.0, token });
         }
         TagEvent::Left(_) => PLATE_TAG.signal(Seen::Nothing),
