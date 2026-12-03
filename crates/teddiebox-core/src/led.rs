@@ -16,7 +16,14 @@ pub enum PlaybackKind {
     Failed,
 }
 
-pub fn led_for(playback: PlaybackKind, battery: BatteryLevel, charging: bool) -> LedState {
+/// `offline` is stock's offline mode: its colour replaces the steady ones,
+/// as stock's light blue replaces its green.
+pub fn led_for(
+    playback: PlaybackKind,
+    battery: BatteryLevel,
+    charging: bool,
+    offline: bool,
+) -> LedState {
     // A failure comes first, even while charging: it is the only state that
     // will not fix itself.
     if playback == PlaybackKind::Failed {
@@ -38,6 +45,9 @@ pub fn led_for(playback: PlaybackKind, battery: BatteryLevel, charging: bool) ->
     match playback {
         // Handled above; listed here so the match is complete.
         PlaybackKind::Failed | PlaybackKind::Fetching => LedState::Error,
+        PlaybackKind::Playing | PlaybackKind::Paused | PlaybackKind::Idle if offline => {
+            LedState::Offline
+        }
         PlaybackKind::Playing => LedState::Playing,
         // Charging is shown only when the box has nothing else to show.
         PlaybackKind::Paused | PlaybackKind::Idle if charging => LedState::Charging,
@@ -62,6 +72,7 @@ pub const fn colour_for(state: LedState) -> Colour {
         // The same red as a fault: either way, the box cannot play.
         LedState::BatteryCritical | LedState::Error => Colour::Red,
         LedState::Setup => Colour::Magenta,
+        LedState::Offline => Colour::White,
     }
 }
 
@@ -81,7 +92,7 @@ const FADE_MS: u32 = 2_000;
 pub fn brightness(state: LedState, setting: LedBrightness, since_ms: u32) -> u8 {
     let steady = matches!(
         state,
-        LedState::Ready | LedState::Playing | LedState::Charging
+        LedState::Ready | LedState::Playing | LedState::Charging | LedState::Offline
     );
     if !steady || since_ms < FULL_FOR_MS {
         return FULL_BRIGHTNESS;
@@ -183,6 +194,7 @@ mod tests {
                 (LedState::BatteryCritical, Colour::Red),
                 (LedState::Error, Colour::Red),
                 (LedState::Setup, Colour::Magenta),
+                (LedState::Offline, Colour::White),
             ]
         );
     }
@@ -222,7 +234,7 @@ mod tests {
         let (playback, battery, charging) = (PlaybackKind::Playing, BatteryLevel::Low, false);
 
         // When
-        let state = led_for(playback, battery, charging);
+        let state = led_for(playback, battery, charging, false);
 
         // Then
         assert_eq!(state, LedState::BatteryLow);
@@ -236,7 +248,7 @@ mod tests {
         let (playback, battery, charging) = (PlaybackKind::Fetching, BatteryLevel::Low, false);
 
         // When
-        let state = led_for(playback, battery, charging);
+        let state = led_for(playback, battery, charging, false);
 
         // Then
         assert_eq!(state, LedState::Fetching);
@@ -250,7 +262,7 @@ mod tests {
         let (playback, battery, charging) = (PlaybackKind::Fetching, BatteryLevel::Ok, true);
 
         // When
-        let state = led_for(playback, battery, charging);
+        let state = led_for(playback, battery, charging, false);
 
         // Then
         assert_eq!(state, LedState::Fetching);
@@ -262,7 +274,7 @@ mod tests {
         let (playback, battery, charging) = (PlaybackKind::Failed, BatteryLevel::Ok, true);
 
         // When
-        let state = led_for(playback, battery, charging);
+        let state = led_for(playback, battery, charging, false);
 
         // Then
         assert_eq!(state, LedState::Error);
@@ -275,7 +287,7 @@ mod tests {
         let (playback, battery, charging) = (PlaybackKind::Idle, BatteryLevel::Ok, true);
 
         // When
-        let state = led_for(playback, battery, charging);
+        let state = led_for(playback, battery, charging, false);
 
         // Then
         assert_eq!(state, LedState::Charging);
@@ -287,7 +299,7 @@ mod tests {
         let (playback, battery, charging) = (PlaybackKind::Playing, BatteryLevel::Ok, false);
 
         // When
-        let state = led_for(playback, battery, charging);
+        let state = led_for(playback, battery, charging, false);
 
         // Then
         assert_eq!(state, LedState::Playing);
@@ -299,7 +311,7 @@ mod tests {
         let (playback, battery, charging) = (PlaybackKind::Idle, BatteryLevel::Ok, false);
 
         // When
-        let state = led_for(playback, battery, charging);
+        let state = led_for(playback, battery, charging, false);
 
         // Then
         assert_eq!(state, LedState::Ready);
@@ -311,7 +323,7 @@ mod tests {
         let (playback, battery, charging) = (PlaybackKind::Fetching, BatteryLevel::Ok, false);
 
         // When
-        let state = led_for(playback, battery, charging);
+        let state = led_for(playback, battery, charging, false);
 
         // Then
         assert_eq!(state, LedState::Fetching);
@@ -323,7 +335,7 @@ mod tests {
         let (playback, battery, charging) = (PlaybackKind::Failed, BatteryLevel::Ok, false);
 
         // When
-        let state = led_for(playback, battery, charging);
+        let state = led_for(playback, battery, charging, false);
 
         // Then
         assert_eq!(state, LedState::Error);
@@ -337,7 +349,7 @@ mod tests {
         let (playback, battery, charging) = (PlaybackKind::Playing, BatteryLevel::Critical, false);
 
         // When
-        let state = led_for(playback, battery, charging);
+        let state = led_for(playback, battery, charging, false);
 
         // Then
         assert_eq!(state, LedState::BatteryCritical);
@@ -351,10 +363,52 @@ mod tests {
         let (playback, battery, charging) = (PlaybackKind::Idle, BatteryLevel::Critical, true);
 
         // When
-        let state = led_for(playback, battery, charging);
+        let state = led_for(playback, battery, charging, false);
 
         // Then
         assert_eq!(state, LedState::Charging);
+    }
+
+    /// Stock's offline status colour replaces its green (`led_task`,
+    /// patterns 0x27 and 0x28).
+    #[test]
+    fn offline_mode_shows_in_place_of_the_steady_colours() {
+        // Given
+        let steady = [
+            (PlaybackKind::Idle, false),
+            (PlaybackKind::Paused, true),
+            (PlaybackKind::Playing, false),
+        ];
+
+        // When
+        let states =
+            steady.map(|(playback, charging)| led_for(playback, BatteryLevel::Ok, charging, true));
+
+        // Then
+        assert_eq!(states, [LedState::Offline; 3]);
+    }
+
+    #[test]
+    fn offline_mode_does_not_hide_a_warning() {
+        // Given
+        let warnings = [
+            (PlaybackKind::Failed, BatteryLevel::Ok),
+            (PlaybackKind::Playing, BatteryLevel::Low),
+            (PlaybackKind::Idle, BatteryLevel::Critical),
+        ];
+
+        // When
+        let states = warnings.map(|(playback, battery)| led_for(playback, battery, false, true));
+
+        // Then
+        assert_eq!(
+            states,
+            [
+                LedState::Error,
+                LedState::BatteryLow,
+                LedState::BatteryCritical
+            ]
+        );
     }
 
     #[test]

@@ -33,6 +33,8 @@ pub enum Unavailable {
     /// The download stopped before the story was whole, or the card would
     /// not take it.
     Interrupted,
+    /// Offline mode is on, so the box does not use the network.
+    Offline,
 }
 
 /// How a download ended, only as detailed as the reducer needs.

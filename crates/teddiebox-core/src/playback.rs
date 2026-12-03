@@ -74,7 +74,14 @@ impl Playback {
         self.position = pos;
     }
 
-    pub fn on_tag_present<I: ContentIndex>(&mut self, tag: TagUid, index: &I) -> Actions {
+    /// `offline` is stock's offline mode: a story on the card plays without
+    /// asking the server about it, and one that is not there is not fetched.
+    pub fn on_tag_present<I: ContentIndex>(
+        &mut self,
+        tag: TagUid,
+        index: &I,
+        offline: bool,
+    ) -> Actions {
         let mut actions = Actions::new();
         // Already handling this figure, so ignore the repeat. Acting on it is
         // harmful: while a story is playing its file is open, and
@@ -90,7 +97,7 @@ impl Playback {
             // Check before playing, not during. Replacing a file while it
             // plays would need two handles on one file and a rename, and
             // `embedded-sdmmc` supports neither.
-            if index.wants_revalidation(tag) {
+            if index.wants_revalidation(tag) && !offline {
                 self.state = State::Checking(tag);
                 let _ = actions.push(Action::Revalidate(tag));
                 return actions;
@@ -99,6 +106,11 @@ impl Playback {
             self.position = from;
             self.state = State::Playing(tag);
             let _ = actions.push(Action::Play { tag, from });
+        } else if offline {
+            self.state = State::Failed;
+            let _ = actions.push(Action::PlayPrompt(Prompt::Unavailable(
+                Unavailable::Offline,
+            )));
         } else {
             self.state = State::Fetching(tag);
             let _ = actions.push(Action::RequestContent(tag));
@@ -256,7 +268,7 @@ mod tests {
         let mut p = Playback::new();
 
         // When
-        let actions = p.on_tag_present(TAG, &unchecked(1));
+        let actions = p.on_tag_present(TAG, &unchecked(1), false);
 
         // Then
         assert_eq!(actions.as_slice(), &[Action::Revalidate(TAG)]);
@@ -267,7 +279,7 @@ mod tests {
     fn a_story_the_server_agrees_with_plays_from_where_it_stopped() {
         // Given
         let mut p = Playback::new();
-        p.on_tag_present(TAG, &unchecked(412));
+        p.on_tag_present(TAG, &unchecked(412), false);
 
         // When
         let actions = p.on_revalidated(TAG, Freshness::Current, &unchecked(412));
@@ -289,7 +301,7 @@ mod tests {
     fn a_stale_story_is_fetched_again_rather_than_played() {
         // Given
         let mut p = Playback::new();
-        p.on_tag_present(TAG, &unchecked(412));
+        p.on_tag_present(TAG, &unchecked(412), false);
 
         // When
         let actions = p.on_revalidated(TAG, Freshness::Stale, &unchecked(412));
@@ -305,7 +317,7 @@ mod tests {
     fn an_answer_for_a_figure_no_longer_on_the_plate_is_ignored() {
         // Given
         let mut p = Playback::new();
-        p.on_tag_present(TAG, &unchecked(1));
+        p.on_tag_present(TAG, &unchecked(1), false);
 
         // When
         let actions = p.on_revalidated(OTHER, Freshness::Stale, &unchecked(1));
@@ -320,7 +332,7 @@ mod tests {
     fn lifting_a_figure_that_is_being_asked_about_aborts_nothing() {
         // Given
         let mut p = Playback::new();
-        p.on_tag_present(TAG, &unchecked(1));
+        p.on_tag_present(TAG, &unchecked(1), false);
 
         // When
         let actions = p.on_tag_absent();
@@ -338,7 +350,7 @@ mod tests {
         let mut p = Playback::new();
 
         // When
-        let actions = p.on_tag_present(TAG, &known(3));
+        let actions = p.on_tag_present(TAG, &known(3), false);
 
         // Then
         assert_eq!(
@@ -350,6 +362,44 @@ mod tests {
         );
     }
 
+    /// Offline, a cached story is not checked first.
+    #[test]
+    fn offline_a_cached_story_plays_without_asking() {
+        // Given
+        let mut p = Playback::new();
+
+        // When
+        let actions = p.on_tag_present(TAG, &unchecked(2), true);
+
+        // Then
+        assert_eq!(
+            actions.as_slice(),
+            &[Action::Play {
+                tag: TAG,
+                from: Position::Exact { page: 2 }
+            }]
+        );
+    }
+
+    /// Stock says Koala instead of fetching.
+    #[test]
+    fn offline_a_missing_story_is_not_fetched() {
+        // Given
+        let mut p = Playback::new();
+
+        // When
+        let actions = p.on_tag_present(TAG, &unknown(), true);
+
+        // Then
+        assert_eq!(
+            actions.as_slice(),
+            &[Action::PlayPrompt(Prompt::Unavailable(
+                Unavailable::Offline
+            ))]
+        );
+        assert_eq!(p.kind(), PlaybackKind::Failed);
+    }
+
     /// A repeated arrival of the playing figure must do nothing. While the
     /// story plays its file is open, and `embedded-sdmmc` cannot open a file
     /// twice, so asking the card would report the story missing and start a
@@ -358,10 +408,10 @@ mod tests {
     fn a_figure_already_playing_is_not_started_again() {
         // Given
         let mut p = Playback::new();
-        p.on_tag_present(TAG, &known(1));
+        p.on_tag_present(TAG, &known(1), false);
 
         // When
-        let again = p.on_tag_present(TAG, &unknown());
+        let again = p.on_tag_present(TAG, &unknown(), false);
 
         // Then
         assert!(
@@ -377,10 +427,10 @@ mod tests {
     fn a_figure_already_being_fetched_is_not_fetched_again() {
         // Given
         let mut p = Playback::new();
-        p.on_tag_present(TAG, &unknown());
+        p.on_tag_present(TAG, &unknown(), false);
 
         // When
-        let again = p.on_tag_present(TAG, &unknown());
+        let again = p.on_tag_present(TAG, &unknown(), false);
 
         // Then
         assert!(again.as_slice().is_empty(), "got: {again:?}");
@@ -392,10 +442,10 @@ mod tests {
     fn a_different_figure_still_replaces_the_one_playing() {
         // Given
         let mut p = Playback::new();
-        p.on_tag_present(TAG, &known(1));
+        p.on_tag_present(TAG, &known(1), false);
 
         // When
-        let swapped = p.on_tag_present(OTHER, &known(7));
+        let swapped = p.on_tag_present(OTHER, &known(7), false);
 
         // Then
         assert_eq!(
@@ -418,7 +468,7 @@ mod tests {
         };
 
         // When
-        let actions = p.on_tag_present(TAG, &never_played);
+        let actions = p.on_tag_present(TAG, &never_played, false);
 
         // Then
         assert_eq!(
@@ -437,7 +487,7 @@ mod tests {
         let mut p = Playback::new();
 
         // When
-        let actions = p.on_tag_present(TAG, &unknown());
+        let actions = p.on_tag_present(TAG, &unknown(), false);
 
         // Then
         assert_eq!(actions.as_slice(), &[Action::RequestContent(TAG)]);
@@ -448,7 +498,7 @@ mod tests {
     fn lifting_the_figure_saves_the_position_and_pauses() {
         // Given
         let mut p = Playback::new();
-        p.on_tag_present(TAG, &known(1));
+        p.on_tag_present(TAG, &known(1), false);
         p.note_position(Position::Exact { page: 77 });
 
         // When
@@ -472,12 +522,12 @@ mod tests {
     fn replacing_the_same_figure_resumes_from_the_saved_position() {
         // Given: played to page 77, then lifted
         let mut p = Playback::new();
-        p.on_tag_present(TAG, &known(1));
+        p.on_tag_present(TAG, &known(1), false);
         p.note_position(Position::Exact { page: 77 });
         p.on_tag_absent();
 
         // When
-        let actions = p.on_tag_present(TAG, &known(77));
+        let actions = p.on_tag_present(TAG, &known(77), false);
 
         // Then
         assert_eq!(
@@ -493,7 +543,7 @@ mod tests {
     fn a_completed_download_starts_playback() {
         // Given
         let mut p = Playback::new();
-        p.on_tag_present(TAG, &unknown());
+        p.on_tag_present(TAG, &unknown(), false);
 
         // When
         let actions = p.on_content_ready(TAG, &known(1));
@@ -513,7 +563,7 @@ mod tests {
     fn a_download_completing_for_a_figure_no_longer_present_is_ignored() {
         // Given
         let mut p = Playback::new();
-        p.on_tag_present(TAG, &unknown());
+        p.on_tag_present(TAG, &unknown(), false);
 
         // When
         let actions = p.on_content_ready(OTHER, &known(1));
@@ -528,7 +578,7 @@ mod tests {
     fn a_missing_story_says_why() {
         // Given
         let mut p = Playback::new();
-        p.on_tag_present(TAG, &unknown());
+        p.on_tag_present(TAG, &unknown(), false);
 
         // When
         let actions = p.on_content_missing(TAG, Unavailable::NoAddress);
@@ -547,7 +597,7 @@ mod tests {
     fn a_failure_for_a_figure_already_lifted_is_ignored() {
         // Given
         let mut p = Playback::new();
-        p.on_tag_present(TAG, &unknown());
+        p.on_tag_present(TAG, &unknown(), false);
 
         // When
         let actions = p.on_content_missing(OTHER, Unavailable::NoContent);
@@ -562,7 +612,7 @@ mod tests {
     fn lifting_a_figure_that_is_still_fetching_abandons_the_download() {
         // Given
         let mut p = Playback::new();
-        p.on_tag_present(TAG, &unknown());
+        p.on_tag_present(TAG, &unknown(), false);
         assert_eq!(p.kind(), PlaybackKind::Fetching);
 
         // When
@@ -577,7 +627,7 @@ mod tests {
     fn lifting_a_playing_figure_does_not_abort_anything() {
         // Given
         let mut p = Playback::new();
-        p.on_tag_present(TAG, &known(7));
+        p.on_tag_present(TAG, &known(7), false);
 
         // When
         let actions = p.on_tag_absent();
@@ -613,7 +663,7 @@ mod tests {
     fn a_story_reaching_its_end_leaves_the_box_idle() {
         // Given
         let mut p = Playback::new();
-        p.on_tag_present(TAG, &known(1));
+        p.on_tag_present(TAG, &known(1), false);
 
         // When
         let actions = p.on_playback_ended();
@@ -629,7 +679,7 @@ mod tests {
     fn a_story_reaching_its_end_saves_no_position() {
         // Given
         let mut p = Playback::new();
-        p.on_tag_present(TAG, &known(1));
+        p.on_tag_present(TAG, &known(1), false);
         p.note_position(Position::Exact { page: 900 });
 
         // When
@@ -645,7 +695,7 @@ mod tests {
     fn an_end_with_nothing_playing_is_ignored() {
         // Given
         let mut p = Playback::new();
-        p.on_tag_present(TAG, &unknown());
+        p.on_tag_present(TAG, &unknown(), false);
 
         // When
         let actions = p.on_playback_ended();
