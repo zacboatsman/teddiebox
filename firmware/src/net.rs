@@ -18,7 +18,7 @@ use esp_radio::wifi::{
     sta::StationConfig, AuthenticationMethodConfig, Config as WifiConfig, ConnectionError,
     ControllerConfig, DisconnectReason, Interface, Password, Ssid, WifiController, WifiError,
 };
-use teddiebox_config::Config;
+use teddiebox_config::{Config, Security};
 use teddiebox_core::heapless;
 
 /// The network the box raises when both ears are held at boot.
@@ -216,7 +216,8 @@ impl<'d, const SOCKETS: usize> Radio<'d, SOCKETS> {
     ///
     /// `key` is either `config`'s passphrase or the key derived from it, as 64
     /// hex characters, which the driver uses directly: a join took 64–72 ms
-    /// with the key against 1.81 s with the passphrase.
+    /// with the key against 1.81 s with the passphrase. An open network uses
+    /// neither.
     pub fn acquire(
         &mut self,
         config: &Config,
@@ -230,13 +231,16 @@ impl<'d, const SOCKETS: usize> Radio<'d, SOCKETS> {
             .filter(|joined| joined.ssid == config.ssid)
             .map(|joined| (joined.bssid, joined.channel));
         let attempt = |key: &str| -> Result<Attempt, Error> {
-            // WPA2-Personal is a *minimum*, so WPA3 access points still work;
-            // open and WEP networks are refused.
+            let authentication = match config.security() {
+                Security::Open => AuthenticationMethodConfig::Open,
+                // A minimum, so WPA3 access points still work; WEP is refused.
+                Security::Passphrase(_) => {
+                    AuthenticationMethodConfig::Wpa2Personal(Password::try_from(key)?)
+                }
+            };
             let station = StationConfig::default()
                 .with_ssid(Ssid::try_from(config.ssid.as_str())?)
-                .with_authentication(AuthenticationMethodConfig::Wpa2Personal(
-                    Password::try_from(key)?,
-                ));
+                .with_authentication(authentication);
             Ok(match hint {
                 Some((bssid, channel)) => Attempt {
                     first: station.clone().with_bssid(bssid).with_channel(channel),

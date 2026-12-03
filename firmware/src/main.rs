@@ -2157,7 +2157,7 @@ async fn bring_up(
 ) -> Option<Unavailable> {
     let Some(config) = credentials() else {
         esp_println::println!(
-            "teddiebox: net no credentials — type `net ssid <name>` then `net pw <passphrase>`"
+            "teddiebox: net no network — type `net ssid <name>`, then `net pw <passphrase>` unless it is open"
         );
         // Not `Refused`, because nothing was tried. A box without credentials
         // already played `ConfigError` when reading the card failed.

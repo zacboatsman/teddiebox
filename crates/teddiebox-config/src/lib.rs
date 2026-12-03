@@ -45,6 +45,7 @@ pub const MAX_UPDATE_URL: usize = 128;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub ssid: String<MAX_SSID>,
+    /// The WiFi passphrase; empty for an open network. See [`Config::security`].
     pub password: String<MAX_PASSWORD>,
     /// `host:port` of the teddyCloud server.
     pub server: String<MAX_SERVER>,
@@ -72,6 +73,26 @@ pub struct Config {
     /// people who know it. A forgotten one is reset over the serial console
     /// in setup mode (`setup pw off`), or removed from the card in a reader.
     pub setup_password: Option<String<MAX_PASSWORD>>,
+}
+
+/// How the box joins its network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Security<'a> {
+    /// No passphrase: the network is open.
+    Open,
+    /// WPA2-Personal or newer, with this passphrase.
+    Passphrase(&'a str),
+}
+
+impl Config {
+    /// How to join [`Config::ssid`]: an empty password means an open network.
+    pub fn security(&self) -> Security<'_> {
+        if self.password.is_empty() {
+            Security::Open
+        } else {
+            Security::Passphrase(&self.password)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -269,13 +290,12 @@ impl Settings {
         self.overridden.ears_skip = true;
     }
 
-    /// The whole configuration, or `None` if it is not yet usable for joining
-    /// a network.
+    /// The whole configuration, or `None` if it names no network to join.
     ///
-    /// Needs both SSID and passphrase. An empty one would make joining fail
-    /// as if the passphrase were wrong.
+    /// A passphrase is not needed: without one the network is open (see
+    /// [`Config::security`]).
     pub fn credentials(&self) -> Option<&Config> {
-        if self.held.ssid.is_empty() || self.held.password.is_empty() {
+        if self.held.ssid.is_empty() {
             return None;
         }
         Some(&self.held)
@@ -1074,24 +1094,43 @@ mod tests {
         assert_eq!(settings.config().server.as_str(), "card:1");
     }
 
-    /// Credentials need both SSID and passphrase.
+    /// An SSID is enough: without a passphrase, the network is open.
     #[test]
-    fn credentials_are_withheld_until_both_halves_are_there() {
+    fn credentials_are_withheld_until_there_is_an_ssid() {
         // Given
         let mut settings = Settings::new();
 
-        // When: nothing typed, then an SSID, then a passphrase
+        // When: nothing typed, then an SSID
         let with_nothing = settings.credentials().is_some();
         settings.set_ssid(String::try_from("Typed").unwrap());
         let with_an_ssid = settings.credentials().is_some();
-        settings.set_password(String::try_from("hunter2").unwrap());
-        let with_both = settings.credentials().is_some();
 
         // Then
-        assert_eq!(
-            (with_nothing, with_an_ssid, with_both),
-            (false, false, true)
-        );
+        assert_eq!((with_nothing, with_an_ssid), (false, true));
+    }
+
+    #[test]
+    fn a_network_without_a_password_is_open() {
+        // Given
+        let text = "ssid = Cafe\nserver = s:1\n";
+
+        // When
+        let c = Config::parse(text).unwrap();
+
+        // Then
+        assert_eq!(c.security(), Security::Open);
+    }
+
+    #[test]
+    fn a_network_with_a_password_is_joined_with_it() {
+        // Given
+        let text = "ssid = Home\npassword = hunter22\nserver = s:1\n";
+
+        // When
+        let c = Config::parse(text).unwrap();
+
+        // Then
+        assert_eq!(c.security(), Security::Passphrase("hunter22"));
     }
 
     #[test]
