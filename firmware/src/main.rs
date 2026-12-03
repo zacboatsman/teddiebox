@@ -39,7 +39,7 @@ use critical_section::Mutex as CsMutex;
 use embassy_executor::Spawner;
 use embassy_futures::select::{select, Either};
 use embassy_time::{Duration, Instant, Timer};
-use teddiebox_config::{Config, Settings};
+use teddiebox_config::{BoxSettings, Config, Settings};
 use teddiebox_console::{MAX_PASSPHRASE, MAX_SSID};
 use teddiebox_core::heapless::String;
 
@@ -983,6 +983,12 @@ fn read_configuration_once(card: &storage::Mounted, done: &mut bool) {
 
     read_anchor(card);
     offline::read(card);
+    // Before the card's config, which pins what it sets.
+    critical_section::with(|cs| {
+        SETTINGS
+            .borrow_ref_mut(cs)
+            .take_server(card.read_box_settings())
+    });
 
     let mut buffer = [0u8; CONFIG_BUFFER];
     match card.read_config(&mut buffer) {
@@ -997,13 +1003,8 @@ fn read_configuration_once(card: &storage::Mounted, done: &mut bool) {
                 );
             }
             esp_println::println!("teddiebox: config server {}", config.server);
-            if inputs::INPUT_EVENTS
-                .try_send(volume_limits(&config))
-                .is_err()
-            {
-                esp_println::println!("teddiebox: volume limits dropped — the queue is full");
-            }
             set_configuration(config);
+            tell_volume_limits();
         }
         Err(trouble) => {
             esp_println::println!(
@@ -1015,8 +1016,35 @@ fn read_configuration_once(card: &storage::Mounted, done: &mut bool) {
     }
 }
 
-/// The card's parental volume limits, for the reducer. A level the card does
-/// not set allows every step.
+/// Takes what teddyCloud says of its settings, for every one the card does
+/// not set, and keeps it on the card. Media task.
+pub(crate) fn take_server_settings(card: &storage::Mounted, server: BoxSettings) {
+    let changed = critical_section::with(|cs| {
+        let mut settings = SETTINGS.borrow_ref_mut(cs);
+        let changed = settings.server_says() != server;
+        settings.take_server(server);
+        changed
+    });
+    if !changed {
+        return;
+    }
+    esp_println::println!("teddiebox: config teddyCloud's settings changed");
+    if let Err(reason) = card.write_box_settings(&server) {
+        esp_println::println!("teddiebox: config teddyCloud's settings not kept — {reason}");
+    }
+    tell_volume_limits();
+}
+
+/// Tells the reducer the parental volume limits now in force.
+fn tell_volume_limits() {
+    let limits = critical_section::with(|cs| volume_limits(SETTINGS.borrow_ref(cs).config()));
+    if inputs::INPUT_EVENTS.try_send(limits).is_err() {
+        esp_println::println!("teddiebox: volume limits dropped — the queue is full");
+    }
+}
+
+/// The parental volume limits, for the reducer. A level nothing sets allows
+/// every step.
 fn volume_limits(config: &Config) -> Event {
     let limit = |level: Option<u8>| {
         level

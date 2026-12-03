@@ -30,7 +30,7 @@ use critical_section::Mutex as CsMutex;
 use embassy_futures::yield_now;
 use embassy_time::Instant;
 use embedded_hal_bus::spi::ExclusiveDevice;
-use teddiebox_config::{Config, ConfigError};
+use teddiebox_config::{BoxSettings, Config, ConfigError, MAX_BOX_SETTINGS};
 
 use batched_writes::BatchedWrites;
 use embedded_sdmmc::{
@@ -126,6 +126,10 @@ const ORDER_FILE: &str = "ORDER.TXT";
 
 /// There while offline mode is on: see [`Mounted::offline`].
 const OFFLINE_FILE: &str = "OFFLINE.TXT";
+
+/// What teddyCloud last said of its settings: see
+/// [`Mounted::read_box_settings`].
+const BOX_SETTINGS_FILE: &str = "SETTINGS.TXT";
 
 /// Where the card's copy of the certificate authority lives.
 ///
@@ -529,6 +533,47 @@ impl Mounted {
         };
         let _ = self.volumes.close_dir(dir);
         deleted
+    }
+
+    /// What teddyCloud last said of its settings, kept in
+    /// `CACHE/SETTINGS.TXT`; none without the file.
+    pub fn read_box_settings(&self) -> BoxSettings {
+        let Ok(cache) = self.volumes.open_dir(self.root, CACHE_DIR) else {
+            return BoxSettings::NONE;
+        };
+        let mut buffer = [0u8; MAX_BOX_SETTINGS];
+        let read = match self
+            .volumes
+            .open_file_in_dir(cache, BOX_SETTINGS_FILE, Mode::ReadOnly)
+        {
+            Ok(file) => {
+                let read = self.volumes.read(file, &mut buffer).unwrap_or(0);
+                self.close_file(file);
+                read
+            }
+            Err(_) => 0,
+        };
+        let _ = self.volumes.close_dir(cache);
+        core::str::from_utf8(&buffer[..read]).map_or(BoxSettings::NONE, BoxSettings::parse)
+    }
+
+    /// Keeps what teddyCloud said of its settings in `CACHE/SETTINGS.TXT`.
+    pub fn write_box_settings(&self, settings: &BoxSettings) -> Result<(), &'static str> {
+        let cache = self.open_or_make_dir(self.root, CACHE_DIR)?;
+        let written = self
+            .volumes
+            .open_file_in_dir(cache, BOX_SETTINGS_FILE, Mode::ReadWriteCreateOrTruncate)
+            .map_err(|_| "the settings file would not open")
+            .and_then(|file| {
+                let written = self
+                    .volumes
+                    .write(file, settings.render().as_bytes())
+                    .map_err(|_| "the settings file would not write");
+                self.close_file(file);
+                written
+            });
+        let _ = self.volumes.close_dir(cache);
+        written
     }
 
     /// Whether offline mode is on: `CACHE/OFFLINE.TXT` is there.
