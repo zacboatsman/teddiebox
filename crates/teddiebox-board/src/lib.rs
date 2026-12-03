@@ -250,9 +250,125 @@ pub const fn side_for_click(axis: Axis, negative: bool) -> Option<Side> {
     }
 }
 
+/// The samples a slap is decided from: the accelerometer's whole FIFO.
+pub const SLAP_WINDOW: usize = 32;
+
+/// Which side of the box a slap came from, given the accelerometer's samples
+/// around it in milligees, by stock firmware's rule.
+///
+/// Each axis's swing is the distance from its lowest sample to its highest,
+/// signed by the larger of the two peaks. A swing on X, the vertical axis when
+/// the box stands upright, at least as large as the smaller of Y and Z is the
+/// box being put down. Otherwise Y and Z both positive is a slap on the left:
+/// it pushes the box to its right, which reads as +Y (measured: five slaps on
+/// the left gave Y+ four times). Both negative is the right. `None` for
+/// anything else, and for a window that is not full.
+pub fn slap_side(samples: &[[i16; 3]]) -> Option<Side> {
+    if samples.len() != SLAP_WINDOW {
+        return None;
+    }
+    let swing = |axis: usize| -> i32 {
+        let (low, high) = samples
+            .iter()
+            .fold((i32::MAX, i32::MIN), |(low, high), sample| {
+                let value = i32::from(sample[axis]);
+                (low.min(value), high.max(value))
+            });
+        let size = high - low;
+        if high.abs() < low.abs() {
+            -size
+        } else {
+            size
+        }
+    };
+    let (x, y, z) = (swing(0), swing(1), swing(2));
+    if x.abs() >= y.abs().min(z.abs()) {
+        return None;
+    }
+    match (y.signum(), z.signum()) {
+        (1, 1) => Some(Side::Left),
+        (-1, -1) => Some(Side::Right),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window of 32 samples at rest, with one sample set to `peak` and the
+    /// next to `rebound`, as a slap leaves them.
+    fn window(peak: [i16; 3], rebound: [i16; 3]) -> [[i16; 3]; SLAP_WINDOW] {
+        let mut samples = [[-1000, 0, 0]; SLAP_WINDOW];
+        samples[10] = peak;
+        samples[11] = rebound;
+        samples
+    }
+
+    /// Positive Y and Z peaks: the box was pushed to its right, by a slap on
+    /// its left. Stock firmware's side 1.
+    #[test]
+    fn positive_y_and_z_peaks_are_a_slap_on_the_left() {
+        // Given
+        let samples = window([-1000, 3000, 2500], [-1000, -1200, -900]);
+
+        // When
+        let side = slap_side(&samples);
+
+        // Then
+        assert_eq!(side, Some(Side::Left));
+    }
+
+    #[test]
+    fn negative_y_and_z_peaks_are_a_slap_on_the_right() {
+        // Given
+        let samples = window([-1000, -3000, -2500], [-1000, 1200, 900]);
+
+        // When
+        let side = slap_side(&samples);
+
+        // Then
+        assert_eq!(side, Some(Side::Right));
+    }
+
+    /// A swing on X at least as large as the smaller of Y and Z is the box
+    /// being put down, not slapped.
+    #[test]
+    fn a_large_swing_on_x_is_not_a_slap() {
+        // Given
+        let samples = window([2000, 3000, 2000], [-1000, 0, 0]);
+
+        // When
+        let side = slap_side(&samples);
+
+        // Then
+        assert_eq!(side, None);
+    }
+
+    #[test]
+    fn y_and_z_peaks_of_opposite_signs_are_not_a_slap() {
+        // Given
+        let samples = window([-1000, 3000, -2500], [-1000, 0, 0]);
+
+        // When
+        let side = slap_side(&samples);
+
+        // Then
+        assert_eq!(side, None);
+    }
+
+    /// Stock decides only from a full window.
+    #[test]
+    fn a_short_window_is_not_a_slap() {
+        // Given
+        let samples = window([-1000, 3000, 2500], [-1000, -1200, -900]);
+
+        // When
+        let side = slap_side(&samples[..SLAP_WINDOW - 1]);
+
+        // Then
+        assert_eq!(side, None);
+    }
 
     /// Gates with the peripherals rail on, so the LED can be lit.
     fn powered() -> Gates {
