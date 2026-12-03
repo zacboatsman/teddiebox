@@ -260,9 +260,140 @@ pub fn slap_side(samples: &[[i16; 3]]) -> Option<Side> {
     }
 }
 
+/// Which way the box is tilted, given the accelerometer's samples in
+/// milligees, by stock firmware's rule.
+///
+/// The samples are averaged. The box is tilted when X, vertical when it stands
+/// upright, is between −899 and −201. Y above 300 and Z above 400 is then a
+/// tilt to the left: the right side is up, and gravity reads +Y/+Z. Y at or
+/// below −301 and Z at or below −351 is to the right. `None` for anything
+/// else, and for no samples.
+pub fn tilt(samples: &[[i16; 3]]) -> Option<Side> {
+    let n = i32::try_from(samples.len()).ok().filter(|&n| n > 0)?;
+    let mean = |axis: usize| -> i32 { samples.iter().map(|s| i32::from(s[axis])).sum::<i32>() / n };
+    let (x, y, z) = (mean(0), mean(1), mean(2));
+    if !(-899..=-201).contains(&x) {
+        return None;
+    }
+    if y > 300 && z > 400 {
+        Some(Side::Left)
+    } else if y <= -301 && z <= -351 {
+        Some(Side::Right)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Gravity's share of each axis, as a box held still reads it.
+    fn held(at: [i16; 3]) -> [[i16; 3]; 8] {
+        [at; 8]
+    }
+
+    /// Stock firmware's class 1, which rewinds.
+    #[test]
+    fn leaning_with_y_and_z_up_is_a_tilt_to_the_left() {
+        // Given
+        let samples = held([-600, 500, 500]);
+
+        // When
+        let tilted = tilt(&samples);
+
+        // Then
+        assert_eq!(tilted, Some(Side::Left));
+    }
+
+    #[test]
+    fn leaning_with_y_and_z_down_is_a_tilt_to_the_right() {
+        // Given
+        let samples = held([-600, -500, -500]);
+
+        // When
+        let tilted = tilt(&samples);
+
+        // Then
+        assert_eq!(tilted, Some(Side::Right));
+    }
+
+    #[test]
+    fn standing_upright_is_no_tilt() {
+        // Given
+        let samples = held([-1000, 0, 0]);
+
+        // When
+        let tilted = tilt(&samples);
+
+        // Then
+        assert_eq!(tilted, None);
+    }
+
+    /// The edges of stock's range on X: −899 and −201 lean, −900 and −200 do
+    /// not.
+    #[test]
+    fn only_a_lean_of_minus_899_to_minus_201_on_x_counts() {
+        // Given
+        let x = [-900, -899, -201, -200];
+
+        // When
+        let tilted = x.map(|x| tilt(&held([x, 500, 500])));
+
+        // Then
+        assert_eq!(tilted, [None, Some(Side::Left), Some(Side::Left), None]);
+    }
+
+    /// Stock's thresholds: Y above 300 and Z above 400 to the left, Y at or
+    /// below −301 and Z at or below −351 to the right.
+    #[test]
+    fn y_and_z_must_both_pass_their_thresholds() {
+        // Given
+        let yz = [
+            (300, 401),
+            (301, 400),
+            (301, 401),
+            (-300, -351),
+            (-301, -350),
+            (-301, -351),
+        ];
+
+        // When
+        let tilted = yz.map(|(y, z)| tilt(&held([-600, y, z])));
+
+        // Then
+        assert_eq!(
+            tilted,
+            [None, None, Some(Side::Left), None, None, Some(Side::Right)]
+        );
+    }
+
+    /// One jolt among still samples does not tilt the box: the samples are
+    /// averaged.
+    #[test]
+    fn the_samples_are_averaged() {
+        // Given
+        let mut samples = held([-1000, 0, 0]);
+        samples[3] = [-600, 4000, 4000];
+
+        // When
+        let tilted = tilt(&samples);
+
+        // Then
+        assert_eq!(tilted, None);
+    }
+
+    #[test]
+    fn no_samples_is_no_tilt() {
+        // Given
+        let samples: [[i16; 3]; 0] = [];
+
+        // When
+        let tilted = tilt(&samples);
+
+        // Then
+        assert_eq!(tilted, None);
+    }
 
     /// A window of 32 samples at rest, with one sample set to `peak` and the
     /// next to `rebound`, as a slap leaves them.
