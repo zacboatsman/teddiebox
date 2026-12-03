@@ -26,7 +26,7 @@ pub use battery::{BatteryConfig, BatteryLevel, BatteryModel};
 pub use led::{colour_for, led_for, PlaybackKind};
 pub use playback::{ContentIndex, Freshness, Playback, Unavailable};
 pub use types::*;
-pub use volume::{db_for, VolumeModel, START as START_VOLUME};
+pub use volume::{db_for, VolumeLimit, VolumeModel, START as START_VOLUME};
 
 /// The `heapless` whose `String` and `Vec` this workspace's crates take and
 /// return. The firmware and the fuzz targets are workspaces of their own that
@@ -77,6 +77,12 @@ pub enum Event {
     /// The box was slapped on one side. The accelerometer detects and latches
     /// it, so this arrives once per slap, however late it is read.
     Slap(Side),
+    /// The parental volume limit for each output: from the card, or from the
+    /// server.
+    VolumeLimits {
+        speaker: VolumeLimit,
+        headphones: VolumeLimit,
+    },
     /// A plug went into the headphone socket, or came out of it.
     ///
     /// Sent by the task that polls the codec's headset-detect register. The
@@ -134,7 +140,6 @@ pub enum Action {
 
 #[derive(Debug, Clone, Copy)]
 pub struct CoreConfig {
-    pub volume_limit: u8,
     pub battery: BatteryConfig,
     /// Milliseconds of inactivity after which the box powers itself off.
     pub idle_timeout_ms: Millis,
@@ -143,7 +148,6 @@ pub struct CoreConfig {
 impl Default for CoreConfig {
     fn default() -> Self {
         Self {
-            volume_limit: MAX_VOLUME,
             battery: BatteryConfig::default(),
             idle_timeout_ms: 5 * 60 * 1_000,
         }
@@ -187,7 +191,7 @@ impl Core {
     pub fn new(config: CoreConfig) -> Self {
         Self {
             config,
-            volumes: [VolumeModel::new(config.volume_limit); 2],
+            volumes: [VolumeModel::new(VolumeLimit::NONE); 2],
             output: Output::Speaker,
             battery: BatteryModel::new(config.battery),
             playback: Playback::new(),
@@ -312,7 +316,7 @@ impl Core {
             | Event::Headphones(_) => {
                 self.last_activity = self.last_tick;
             }
-            Event::Battery { .. } | Event::Charger(_) => {}
+            Event::Battery { .. } | Event::Charger(_) | Event::VolumeLimits { .. } => {}
         }
     }
 
@@ -383,6 +387,11 @@ impl Core {
             // playing, so a child who pulls the plug does not lose their
             // place.
             Event::Headphones(plugged) => self.handle_headphones(plugged, actions),
+
+            Event::VolumeLimits {
+                speaker,
+                headphones,
+            } => self.handle_volume_limits(speaker, headphones, actions),
         }
         true
     }
@@ -421,6 +430,26 @@ impl Core {
         }
         self.step_volume(ear, actions);
         true
+    }
+
+    /// Lowers an output's volume to its new limit at once. Only the output
+    /// playing now is told to the codec; the other plays at its own level
+    /// when it is chosen.
+    fn handle_volume_limits(
+        &mut self,
+        speaker: VolumeLimit,
+        headphones: VolumeLimit,
+        actions: &mut Actions,
+    ) {
+        for (output, limit) in [(Output::Speaker, speaker), (Output::Headphones, headphones)] {
+            let lowered = self.volumes[output as usize].set_limit(limit);
+            if let (Some(step), true) = (lowered, output == self.output) {
+                let _ = actions.push(Action::SetVolume {
+                    step,
+                    db: db_for(output, step),
+                });
+            }
+        }
     }
 
     fn handle_headphones(&mut self, plugged: bool, actions: &mut Actions) {
@@ -1342,6 +1371,61 @@ mod tests {
                 .any(|a| matches!(a, Action::Pause | Action::Stop | Action::SeekTo(_))),
             "{actions:?}"
         );
+    }
+
+    /// A parent's limit applies at once, not at the next press.
+    #[test]
+    fn a_lower_limit_turns_the_playing_output_down() {
+        // Given
+        let mut c = core();
+        assert_eq!(c.volume(), Volume(8));
+
+        // When
+        let actions = c.handle(
+            Event::VolumeLimits {
+                speaker: VolumeLimit::from_level(0).unwrap(),
+                headphones: VolumeLimit::NONE,
+            },
+            &Index,
+        );
+
+        // Then
+        assert_eq!(c.volume(), Volume(6));
+        assert!(contains(
+            &actions,
+            Action::SetVolume {
+                step: Volume(6),
+                db: -22
+            }
+        ));
+    }
+
+    /// The headphones' limit is their own: it leaves the speaker playing.
+    #[test]
+    fn a_headphone_limit_leaves_the_speaker_alone() {
+        // Given
+        let mut c = core();
+
+        // When
+        let actions = c.handle(
+            Event::VolumeLimits {
+                speaker: VolumeLimit::NONE,
+                headphones: VolumeLimit::from_level(0).unwrap(),
+            },
+            &Index,
+        );
+        let speaker = c.volume();
+        c.handle(Event::Headphones(true), &Index);
+
+        // Then
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::SetVolume { .. })),
+            "{actions:?}"
+        );
+        assert_eq!(speaker, Volume(8));
+        assert_eq!(c.volume(), Volume(6));
     }
 
     /// The volume changes with the output, or the headphones would start at

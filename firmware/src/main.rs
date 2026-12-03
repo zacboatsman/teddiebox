@@ -67,7 +67,7 @@ use teddiebox_core::tone;
 
 use teddiebox_core::{
     colour_for, Action, Core, CoreConfig, Ear, Event, Freshness, LedState, Output as AudioOutput,
-    Position, PowerOffReason, TagUid, Unavailable,
+    Position, PowerOffReason, TagUid, Unavailable, VolumeLimit,
 };
 use teddiebox_download::{
     CardSays, ContentPath, ContentSink, Handshake, Head, Outcome, Pages, Placement, Plan, Sidecar,
@@ -1028,6 +1028,12 @@ fn read_configuration_once(card: &storage::Mounted, done: &mut bool) {
                 config.server,
                 config.password.len()
             );
+            if inputs::INPUT_EVENTS
+                .try_send(volume_limits(&config))
+                .is_err()
+            {
+                esp_println::println!("teddiebox: volume limits dropped — the queue is full");
+            }
             set_configuration(config);
         }
         Err(trouble) => {
@@ -1037,6 +1043,20 @@ fn read_configuration_once(card: &storage::Mounted, done: &mut bool) {
             );
             SOUND_REQUEST.store(Sound::ConfigError.file(), Ordering::Relaxed);
         }
+    }
+}
+
+/// The card's parental volume limits, for the reducer. A level the card does
+/// not set allows every step.
+fn volume_limits(config: &Config) -> Event {
+    let limit = |level: Option<u8>| {
+        level
+            .and_then(VolumeLimit::from_level)
+            .unwrap_or(VolumeLimit::NONE)
+    };
+    Event::VolumeLimits {
+        speaker: limit(config.speaker_volume_limit),
+        headphones: limit(config.headphone_volume_limit),
     }
 }
 

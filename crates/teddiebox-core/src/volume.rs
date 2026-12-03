@@ -37,6 +37,31 @@ pub const fn db_for(output: Output, volume: Volume) -> i8 {
     }
 }
 
+/// A parental volume limit, in the levels the cloud and stock's settings use:
+/// 0 to 3, allowing steps up to 6, 9, 12 or 15.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VolumeLimit(u8);
+
+impl VolumeLimit {
+    /// Every step allowed.
+    pub const NONE: Self = Self(3);
+
+    /// `None` for a level that does not exist.
+    pub const fn from_level(level: u8) -> Option<Self> {
+        if level <= Self::NONE.0 {
+            Some(Self(level))
+        } else {
+            None
+        }
+    }
+
+    /// The loudest step it allows.
+    pub const fn loudest(self) -> Volume {
+        const LOUDEST: [u8; 4] = [6, 9, 12, MAX_VOLUME];
+        Volume(LOUDEST[self.0 as usize])
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct VolumeModel {
     current: u8,
@@ -44,10 +69,9 @@ pub struct VolumeModel {
 }
 
 impl VolumeModel {
-    /// `limit` is clamped to `0..=MAX_VOLUME`. Starts at [`START`], or at the
-    /// limit if that is lower.
-    pub fn new(limit: u8) -> Self {
-        let limit = limit.min(MAX_VOLUME);
+    /// Starts at [`START`], or at the limit if that is lower.
+    pub fn new(limit: VolumeLimit) -> Self {
+        let limit = limit.loudest().0;
         Self {
             current: START.0.min(limit),
             limit,
@@ -58,8 +82,17 @@ impl VolumeModel {
         Volume(self.current)
     }
 
-    pub fn limit(&self) -> u8 {
-        self.limit
+    /// Changes the limit, and turns the volume down to it if it is above.
+    ///
+    /// Returns the new volume if it changed. A higher limit never raises the
+    /// volume.
+    pub fn set_limit(&mut self, limit: VolumeLimit) -> Option<Volume> {
+        self.limit = limit.loudest().0;
+        if self.current <= self.limit {
+            return None;
+        }
+        self.current = self.limit;
+        Some(Volume(self.current))
     }
 
     /// Returns the new volume, or `None` if already at the ceiling.
@@ -141,7 +174,7 @@ mod tests {
     #[test]
     fn a_box_with_no_parental_limit_starts_on_step_eight() {
         // Given
-        let no_limit = MAX_VOLUME;
+        let no_limit = VolumeLimit::NONE;
 
         // When
         let model = VolumeModel::new(no_limit);
@@ -153,7 +186,7 @@ mod tests {
     #[test]
     fn a_box_limited_below_the_start_step_starts_at_its_limit() {
         // Given
-        let limit = 6;
+        let limit = VolumeLimit::from_level(0).unwrap();
 
         // When
         let model = VolumeModel::new(limit);
@@ -165,7 +198,7 @@ mod tests {
     #[test]
     fn stepping_up_increases_by_one() {
         // Given
-        let mut v = VolumeModel::new(MAX_VOLUME);
+        let mut v = VolumeModel::new(VolumeLimit::NONE);
 
         // When
         let stepped = v.up();
@@ -178,7 +211,7 @@ mod tests {
     #[test]
     fn stepping_up_stops_at_the_parental_limit() {
         // Given
-        let mut v = VolumeModel::new(9);
+        let mut v = VolumeModel::new(VolumeLimit::from_level(1).unwrap());
         v.up();
         assert_eq!(v.current(), Volume(9));
 
@@ -193,7 +226,7 @@ mod tests {
     #[test]
     fn stepping_down_decreases_by_one() {
         // Given
-        let mut v = VolumeModel::new(MAX_VOLUME);
+        let mut v = VolumeModel::new(VolumeLimit::NONE);
 
         // When
         let stepped = v.down();
@@ -206,7 +239,8 @@ mod tests {
     #[test]
     fn stepping_down_stops_at_the_quietest_step() {
         // Given
-        let mut v = VolumeModel::new(0);
+        let mut v = VolumeModel::new(VolumeLimit::from_level(0).unwrap());
+        while v.down().is_some() {}
         assert_eq!(v.current(), Volume(0));
 
         // When
@@ -216,15 +250,63 @@ mod tests {
         assert_eq!(stepped, None);
     }
 
+    /// Stock's levels.
     #[test]
-    fn a_limit_above_the_maximum_is_clamped() {
+    fn the_four_limit_levels_allow_steps_up_to_6_9_12_and_15() {
         // Given
-        let too_high = 250;
+        let levels = [0, 1, 2, 3];
 
         // When
-        let model = VolumeModel::new(too_high);
+        let loudest = levels.map(|level| VolumeLimit::from_level(level).map(VolumeLimit::loudest));
 
         // Then
-        assert_eq!(model.limit(), MAX_VOLUME);
+        assert_eq!(
+            loudest,
+            [
+                Some(Volume(6)),
+                Some(Volume(9)),
+                Some(Volume(12)),
+                Some(Volume(15))
+            ]
+        );
+    }
+
+    #[test]
+    fn there_is_no_fifth_limit_level() {
+        // Given
+        let level = 4;
+
+        // When
+        let limit = VolumeLimit::from_level(level);
+
+        // Then
+        assert_eq!(limit, None);
+    }
+
+    #[test]
+    fn a_lower_limit_turns_the_volume_down_to_it_at_once() {
+        // Given
+        let mut v = VolumeModel::new(VolumeLimit::NONE);
+        assert_eq!(v.current(), Volume(8));
+
+        // When
+        let changed = v.set_limit(VolumeLimit::from_level(0).unwrap());
+
+        // Then
+        assert_eq!(changed, Some(Volume(6)));
+        assert_eq!(v.current(), Volume(6));
+    }
+
+    #[test]
+    fn a_higher_limit_leaves_the_volume_where_it_is() {
+        // Given
+        let mut v = VolumeModel::new(VolumeLimit::from_level(0).unwrap());
+
+        // When
+        let changed = v.set_limit(VolumeLimit::NONE);
+
+        // Then
+        assert_eq!(changed, None);
+        assert_eq!(v.current(), Volume(6));
     }
 }

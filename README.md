@@ -131,6 +131,8 @@ Options:
 | `ears_skip` | `yes` | holding an ear skips a chapter. `yes`/`no`, `true`/`false` or `1`/`0`. `no` gives stock ear behaviour, see [Chapter skip](#chapter-skip) |
 | `update_url` | none | `https://` URL of an update manifest, up to 128 characters. Without it the box never checks for updates, see [Updates over the air](#updates-over-the-air). An empty value is an error |
 | `setup_password` | `teddiebox` | passphrase of the setup network, 8 to 63 characters, see [Setup mode](#changing-settings-without-an-sd-card-reader) |
+| `speaker_volume_limit` | `3` | loudest speaker volume, `0` to `3`: the steps up to 6, 9, 12 or all 15 |
+| `headphone_volume_limit` | `3` | the same for headphones |
 
 A file without `ssid` or `server` is rejected.
 

@@ -14,7 +14,8 @@ use teddiebox_core::{Ear, Event};
 
 use crate::{park_task, PARKED};
 
-/// Input events (ear presses and slaps) waiting for the reducer.
+/// Events from other tasks waiting for the reducer: ear presses and slaps,
+/// battery and charger readings, and the card's volume limits.
 ///
 /// A channel rather than a `Signal` like [`crate::nfc::PLATE_TAG`], because these
 /// are events, not a state, and none may be lost: `Core` pairs each
