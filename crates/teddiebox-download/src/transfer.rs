@@ -218,7 +218,7 @@ impl Transfer {
     /// is a previous download still being written.
     pub fn gave_up(&mut self) {
         self.outcomes
-            .report_if_silent(Outcome::Failed(Unavailable::Unreachable), self.requested);
+            .report_if_silent(Outcome::Failed(Unavailable::Interrupted), self.requested);
         if self.phase == Phase::Asking {
             self.phase = Phase::Idle;
         }
@@ -337,12 +337,12 @@ impl Transfer {
 
     /// The file could not be opened, or the server's range does not fit it.
     ///
-    /// Reported as `Unreachable`: a card problem is not the server's fault,
-    /// but "reached and has nothing" would be wrong, and `Unreachable` makes
+    /// Reported as `Interrupted`: a card problem is not the server's fault,
+    /// but "reached and has nothing" would be wrong, and `Interrupted` makes
     /// the box try again next time.
     pub fn open_failed(&mut self) {
         self.outcomes
-            .report(Outcome::Failed(Unavailable::Unreachable), self.figure);
+            .report(Outcome::Failed(Unavailable::Interrupted), self.figure);
         self.aborted = true;
         self.phase = Phase::Idle;
     }
@@ -353,7 +353,7 @@ impl Transfer {
     /// producer has ended.
     pub fn write_failed(&mut self) {
         self.outcomes
-            .report(Outcome::Failed(Unavailable::Unreachable), self.figure);
+            .report(Outcome::Failed(Unavailable::Interrupted), self.figure);
         self.aborted = true;
         self.broken = true;
     }
@@ -368,7 +368,7 @@ impl Transfer {
     ///
     /// A stopped transfer is not necessarily a whole story, so this compares
     /// where the body started plus what was written against the server's
-    /// length. A short one reports `Unreachable` unless it was abandoned, in
+    /// length. A short one reports `Interrupted` unless it was abandoned, in
     /// which case the reducer has already moved on.
     pub fn finish(&mut self, written: u32) -> Option<Finished> {
         if self.phase != Phase::Ended || (written < self.sent && !self.broken) {
@@ -379,7 +379,7 @@ impl Transfer {
             self.outcomes.report(Outcome::Completed, self.figure);
         } else if !self.aborted {
             self.outcomes
-                .report_if_silent(Outcome::Failed(Unavailable::Unreachable), self.figure);
+                .report_if_silent(Outcome::Failed(Unavailable::Interrupted), self.figure);
         }
         self.phase = Phase::Idle;
         self.aborted = false;
@@ -523,7 +523,7 @@ mod tests {
         // Then
         assert_eq!(
             transfer.take_outcome(),
-            Some((Outcome::Failed(Unavailable::Unreachable), FIGURE))
+            Some((Outcome::Failed(Unavailable::Interrupted), FIGURE))
         );
     }
 
@@ -578,7 +578,7 @@ mod tests {
         transfer.planned(nothing_cached());
 
         // When
-        transfer.ended(Some(Outcome::Failed(Unavailable::Unreachable)));
+        transfer.ended(Some(Outcome::Failed(Unavailable::Interrupted)));
         let first = transfer.next(false);
         let second = transfer.next(false);
 
@@ -807,7 +807,7 @@ mod tests {
         assert!(matches!(finished, Some(Finished { whole: false, .. })));
         assert_eq!(
             transfer.take_outcome(),
-            Some((Outcome::Failed(Unavailable::Unreachable), FIGURE))
+            Some((Outcome::Failed(Unavailable::Interrupted), FIGURE))
         );
     }
 
@@ -895,7 +895,7 @@ mod tests {
         assert_eq!(transfer.next(false), Work::Idle);
         assert_eq!(
             transfer.take_outcome(),
-            Some((Outcome::Failed(Unavailable::Unreachable), FIGURE))
+            Some((Outcome::Failed(Unavailable::Interrupted), FIGURE))
         );
     }
 
@@ -926,7 +926,7 @@ mod tests {
         assert!(transfer.should_stop());
         assert_eq!(
             transfer.take_outcome(),
-            Some((Outcome::Failed(Unavailable::Unreachable), FIGURE))
+            Some((Outcome::Failed(Unavailable::Interrupted), FIGURE))
         );
     }
 
@@ -953,7 +953,7 @@ mod tests {
         let mut transfer = running(nothing_cached(), whole_file(Some(4_000)));
 
         // When
-        let reported = transfer.could_not_connect(Outcome::Failed(Unavailable::Unreachable));
+        let reported = transfer.could_not_connect(Outcome::Failed(Unavailable::ServerUnreachable));
 
         // Then
         assert!(!reported);
@@ -973,7 +973,7 @@ mod tests {
         // Given
         let mut transfer = running(nothing_cached(), whole_file(Some(4_000)));
         transfer.sent(4_000);
-        transfer.ended(Some(Outcome::Failed(Unavailable::Unreachable)));
+        transfer.ended(Some(Outcome::Failed(Unavailable::Interrupted)));
 
         // When
         transfer.finish(4_000);
@@ -1013,7 +1013,7 @@ mod tests {
         // Then
         assert_eq!(
             transfer.take_outcome(),
-            Some((Outcome::Failed(Unavailable::Unreachable), FIGURE))
+            Some((Outcome::Failed(Unavailable::Interrupted), FIGURE))
         );
     }
 
@@ -1031,7 +1031,7 @@ mod tests {
         // Then
         assert_eq!(
             transfer.take_outcome(),
-            Some((Outcome::Failed(Unavailable::Unreachable), FIGURE))
+            Some((Outcome::Failed(Unavailable::Interrupted), FIGURE))
         );
     }
 
@@ -1070,7 +1070,7 @@ mod tests {
         let mut transfer = with_unread_refusal();
 
         // When
-        let reported = transfer.could_not_connect(Outcome::Failed(Unavailable::Unreachable));
+        let reported = transfer.could_not_connect(Outcome::Failed(Unavailable::ServerUnreachable));
 
         // Then
         assert!(!reported);
@@ -1091,7 +1091,7 @@ mod tests {
         // When
         transfer.ask(PATH);
         transfer.planned(nothing_cached());
-        transfer.ended(Some(Outcome::Failed(Unavailable::Unreachable)));
+        transfer.ended(Some(Outcome::Failed(Unavailable::Interrupted)));
 
         // Then
         assert_eq!(transfer.next(false), Work::Discard);
@@ -1216,7 +1216,7 @@ mod tests {
         assert_eq!(first_work, Work::Discard);
         assert_eq!(
             transfer.take_outcome(),
-            Some((Outcome::Failed(Unavailable::Unreachable), OTHER_FIGURE))
+            Some((Outcome::Failed(Unavailable::Interrupted), OTHER_FIGURE))
         );
     }
 }

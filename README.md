@@ -51,6 +51,23 @@ removes the oldest downloads, until 30 % is free.
 - A FAT16 card keeps no count of its free space, so nothing is removed from
   one.
 
+### When a story cannot be fetched
+
+As on a stock box, the box says what went wrong, most often with a codeword
+that Tonies' help pages explain:
+
+| cause | message |
+|---|---|
+| no known network, or none set | Turtle |
+| the Wi-Fi passphrase was refused | "I think your password is wrong" |
+| joining the network failed | Elephant |
+| the network gave no address | Hedgehog |
+| the server was not reached | Ant |
+| the secure connection failed | Owl |
+| the server answered with a fault | Meerkat |
+| the server has no story for the figure | Groundhog |
+| the download stopped part way | "The download has stopped too soon" |
+
 ### Chapter skip
 
 - **Hold an ear** for about half a second: the larger (right) ear skips

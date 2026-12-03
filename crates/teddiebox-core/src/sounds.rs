@@ -84,30 +84,39 @@ pub enum Sound {
     BatteryCritical,
     /// "Now I'm ready for the Tonies."
     Ready,
-    /// A download was interrupted.
-    NetworkError,
+    /// "The download has stopped too soon."
+    DownloadStopped,
     /// "Help me with the config."
     ///
     /// For a `/CONFIG.TXT` that is missing, truncated or malformed. The box
     /// still plays everything already on the card; this tells a parent
     /// without a serial cable that the config needs fixing.
     ConfigError,
-    /// "No Internet."
-    ///
-    /// The network could not be reached: association or DHCP failed, or the
-    /// server did not answer.
-    NoInternet,
+    /// "I'm not connected to the internet", codeword Turtle: no known network
+    /// is there.
+    NoKnownNetwork,
     /// "Wrong password."
     ///
     /// The Wi-Fi passphrase. A wrong one shows up as
     /// `FourWayHandshakeTimeout`, which is different from a network being out
     /// of range, so the box can tell the two apart.
     WrongPassword,
-    /// The box reached the server and there is no story for this figure.
+    /// The box reached the server and there is no story for this figure,
+    /// codeword Groundhog.
     ///
-    /// Identified by listening. It sits between `NoInternet` and
+    /// Identified by listening. It sits between `NoKnownNetwork` and
     /// `WrongPassword`, so the three are easy to mix up.
     NoStory,
+    /// Codeword Hedgehog: the box joined the network but got no address.
+    NoAddress,
+    /// Codeword Ant: the network is there, the server is not.
+    NoServer,
+    /// Codeword Meerkat: the server answered with a fault.
+    ServerError,
+    /// Codeword Owl: the secure connection to the server failed.
+    SecureConnectionFailed,
+    /// Codeword Elephant: joining the network failed.
+    JoinFailed,
 }
 
 impl Sound {
@@ -115,11 +124,25 @@ impl Sound {
     pub const fn for_prompt(prompt: crate::Prompt) -> Self {
         match prompt {
             crate::Prompt::Startup => Self::Startup,
-            crate::Prompt::NoNetwork => Self::NoInternet,
             crate::Prompt::BatteryLow => Self::BatteryLow,
             crate::Prompt::BatteryCritical => Self::BatteryCritical,
-            crate::Prompt::NoContent => Self::NoStory,
-            crate::Prompt::WrongPassword => Self::WrongPassword,
+            crate::Prompt::Unavailable(why) => Self::for_unavailable(why),
+        }
+    }
+
+    /// The message for why a story is missing, as stock firmware picks it.
+    pub const fn for_unavailable(why: crate::Unavailable) -> Self {
+        use crate::Unavailable;
+        match why {
+            Unavailable::NoNetwork => Self::NoKnownNetwork,
+            Unavailable::Refused => Self::WrongPassword,
+            Unavailable::JoinFailed => Self::JoinFailed,
+            Unavailable::NoAddress => Self::NoAddress,
+            Unavailable::ServerUnreachable => Self::NoServer,
+            Unavailable::SecureConnection => Self::SecureConnectionFailed,
+            Unavailable::ServerError => Self::ServerError,
+            Unavailable::NoContent => Self::NoStory,
+            Unavailable::Interrupted => Self::DownloadStopped,
         }
     }
 
@@ -130,11 +153,16 @@ impl Sound {
             Self::BatteryLow => 0x0000_0003,
             Self::BatteryCritical => 0x0000_0009,
             Self::Ready => 0x0000_0010,
-            Self::NetworkError => 0x0000_000F,
+            Self::DownloadStopped => 0x0000_000F,
             Self::ConfigError => 0x0000_000B,
-            Self::NoInternet => 0x0000_0011,
+            Self::NoKnownNetwork => 0x0000_0011,
             Self::WrongPassword => 0x0000_0013,
             Self::NoStory => 0x0000_0012,
+            Self::NoAddress => 0x0000_0014,
+            Self::NoServer => 0x0000_0015,
+            Self::ServerError => 0x0000_0016,
+            Self::SecureConnectionFailed => 0x0000_0017,
+            Self::JoinFailed => 0x0000_0018,
         }
     }
 }
@@ -142,7 +170,7 @@ impl Sound {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Prompt;
+    use crate::{Prompt, Unavailable};
 
     /// Written as literals, so the test can disagree with the table. Every
     /// file was identified by listening; the Toniebox wiki is wrong in places.
@@ -155,11 +183,16 @@ mod tests {
             Sound::BatteryLow,
             Sound::BatteryCritical,
             Sound::ConfigError,
-            Sound::NetworkError,
+            Sound::DownloadStopped,
             Sound::Ready,
-            Sound::NoInternet,
+            Sound::NoKnownNetwork,
             Sound::NoStory,
             Sound::WrongPassword,
+            Sound::NoAddress,
+            Sound::NoServer,
+            Sound::ServerError,
+            Sound::SecureConnectionFailed,
+            Sound::JoinFailed,
         ];
 
         // When
@@ -174,11 +207,17 @@ mod tests {
                 (Sound::BatteryLow, 0x0000_0003), // "caution, battery is low"
                 (Sound::BatteryCritical, 0x0000_0009), // the wiki says 0x03
                 (Sound::ConfigError, 0x0000_000B),
-                (Sound::NetworkError, 0x0000_000F),
+                (Sound::DownloadStopped, 0x0000_000F),
                 (Sound::Ready, 0x0000_0010),
-                (Sound::NoInternet, 0x0000_0011), // 0x11 to 0x13 are easy to mix up
+                (Sound::NoKnownNetwork, 0x0000_0011), // 0x11 to 0x13 are easy to mix up
                 (Sound::NoStory, 0x0000_0012),
                 (Sound::WrongPassword, 0x0000_0013),
+                // From stock's request map
+                (Sound::NoAddress, 0x0000_0014),
+                (Sound::NoServer, 0x0000_0015),
+                (Sound::ServerError, 0x0000_0016),
+                (Sound::SecureConnectionFailed, 0x0000_0017),
+                (Sound::JoinFailed, 0x0000_0018),
             ]
         );
     }
@@ -194,11 +233,16 @@ mod tests {
             Sound::BatteryLow,
             Sound::BatteryCritical,
             Sound::Ready,
-            Sound::NetworkError,
+            Sound::DownloadStopped,
             Sound::ConfigError,
-            Sound::NoInternet,
+            Sound::NoKnownNetwork,
             Sound::WrongPassword,
             Sound::NoStory,
+            Sound::NoAddress,
+            Sound::NoServer,
+            Sound::ServerError,
+            Sound::SecureConnectionFailed,
+            Sound::JoinFailed,
         ];
 
         // When
@@ -277,14 +321,7 @@ mod tests {
     #[test]
     fn each_prompt_maps_to_its_file() {
         // Given
-        let prompts = [
-            Prompt::Startup,
-            Prompt::NoNetwork,
-            Prompt::BatteryLow,
-            Prompt::BatteryCritical,
-            Prompt::NoContent,
-            Prompt::WrongPassword,
-        ];
+        let prompts = [Prompt::Startup, Prompt::BatteryLow, Prompt::BatteryCritical];
 
         // When
         let sounds = prompts.map(|prompt| (prompt, Sound::for_prompt(prompt)));
@@ -294,11 +331,44 @@ mod tests {
             sounds,
             [
                 (Prompt::Startup, Sound::Startup),
-                (Prompt::NoNetwork, Sound::NoInternet),
                 (Prompt::BatteryLow, Sound::BatteryLow),
                 (Prompt::BatteryCritical, Sound::BatteryCritical),
-                (Prompt::NoContent, Sound::NoStory),
-                (Prompt::WrongPassword, Sound::WrongPassword),
+            ]
+        );
+    }
+
+    /// Stock firmware's choices, and Tonies' codeword meanings.
+    #[test]
+    fn each_reason_a_story_is_missing_has_stocks_message() {
+        // Given
+        let reasons = [
+            Unavailable::NoNetwork,
+            Unavailable::Refused,
+            Unavailable::JoinFailed,
+            Unavailable::NoAddress,
+            Unavailable::ServerUnreachable,
+            Unavailable::SecureConnection,
+            Unavailable::ServerError,
+            Unavailable::NoContent,
+            Unavailable::Interrupted,
+        ];
+
+        // When
+        let files = reasons.map(|why| (why, Sound::for_prompt(Prompt::Unavailable(why)).file()));
+
+        // Then
+        assert_eq!(
+            files,
+            [
+                (Unavailable::NoNetwork, 0x0000_0011),         // Turtle
+                (Unavailable::Refused, 0x0000_0013),           // wrong password
+                (Unavailable::JoinFailed, 0x0000_0018),        // Elephant
+                (Unavailable::NoAddress, 0x0000_0014),         // Hedgehog
+                (Unavailable::ServerUnreachable, 0x0000_0015), // Ant
+                (Unavailable::SecureConnection, 0x0000_0017),  // Owl
+                (Unavailable::ServerError, 0x0000_0016),       // Meerkat
+                (Unavailable::NoContent, 0x0000_0012),         // Groundhog
+                (Unavailable::Interrupted, 0x0000_000F),       // stopped too soon
             ]
         );
     }

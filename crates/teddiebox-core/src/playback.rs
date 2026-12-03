@@ -192,11 +192,7 @@ impl Playback {
             return actions;
         }
         self.state = State::Failed;
-        let _ = actions.push(Action::PlayPrompt(match why {
-            Unavailable::Unreachable => Prompt::NoNetwork,
-            Unavailable::Refused => Prompt::WrongPassword,
-            Unavailable::NoContent => Prompt::NoContent,
-        }));
+        let _ = actions.push(Action::PlayPrompt(Prompt::Unavailable(why)));
         actions
     }
 }
@@ -527,50 +523,22 @@ mod tests {
         assert_eq!(p.kind(), PlaybackKind::Fetching);
     }
 
+    /// Each reason has its own message; see `Sound::for_unavailable`.
     #[test]
-    fn a_figure_the_server_has_no_story_for_says_so() {
+    fn a_missing_story_says_why() {
         // Given
         let mut p = Playback::new();
         p.on_tag_present(TAG, &unknown());
 
         // When
-        let actions = p.on_content_missing(TAG, Unavailable::NoContent);
-
-        // Then
-        assert_eq!(actions.as_slice(), &[Action::PlayPrompt(Prompt::NoContent)]);
-        assert_eq!(p.kind(), PlaybackKind::Failed);
-    }
-
-    /// A network problem gets its own prompt, because the user can check it.
-    #[test]
-    fn a_figure_that_could_not_be_reached_blames_the_network() {
-        // Given
-        let mut p = Playback::new();
-        p.on_tag_present(TAG, &unknown());
-
-        // When
-        let actions = p.on_content_missing(TAG, Unavailable::Unreachable);
-
-        // Then
-        assert_eq!(actions.as_slice(), &[Action::PlayPrompt(Prompt::NoNetwork)]);
-        assert_eq!(p.kind(), PlaybackKind::Failed);
-    }
-
-    /// A refused passphrase is not a missing network. The user should check
-    /// the passphrase on the card, not the router.
-    #[test]
-    fn a_figure_whose_network_refused_the_passphrase_blames_the_passphrase() {
-        // Given
-        let mut p = Playback::new();
-        p.on_tag_present(TAG, &unknown());
-
-        // When
-        let actions = p.on_content_missing(TAG, Unavailable::Refused);
+        let actions = p.on_content_missing(TAG, Unavailable::NoAddress);
 
         // Then
         assert_eq!(
             actions.as_slice(),
-            &[Action::PlayPrompt(Prompt::WrongPassword)]
+            &[Action::PlayPrompt(Prompt::Unavailable(
+                Unavailable::NoAddress
+            ))]
         );
         assert_eq!(p.kind(), PlaybackKind::Failed);
     }

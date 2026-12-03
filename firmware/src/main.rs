@@ -349,22 +349,39 @@ fn probe_ended(ruid: u64) {
     post_answer(ruid, teddiebox_download::Answer::Nothing);
 }
 
-/// Turns a failed fetch into one of the reducer's two reasons.
+/// Turns a failed fetch into the reason the box tells, as finely as stock
+/// firmware tells it.
 ///
 /// A `404` or `403` means the server answered but has no story for this
 /// figure (teddyCloud answers `403` to a request without a usable token).
-/// Anything else (name lookup, socket, handshake, server error) counts as
-/// "not reached". The console prints the exact error.
+/// No name or no connection means the server was not reached; a failed
+/// handshake or stream, the secure connection; a body cut short, the
+/// download stopped; any other answer, a fault of the server's. The console
+/// prints the exact error.
 ///
 /// [`tls::Error::Abandoned`] is handled before this is called, because a
-/// transfer that was told to stop is not a failure. If that handling were
-/// removed, the catch-all below would report every lifted figure as a
-/// network fault.
+/// transfer that was told to stop is not a failure.
 fn why_unavailable(error: &tls::Error) -> Unavailable {
+    use teddiebox_cloud::CloudError;
     match error {
         tls::Error::NoContent => Unavailable::NoContent,
         tls::Error::Cloud(cloud) if cloud.means_no_content() => Unavailable::NoContent,
-        _ => Unavailable::Unreachable,
+        tls::Error::MalformedServer | tls::Error::NoSuchHost | tls::Error::Connect => {
+            Unavailable::ServerUnreachable
+        }
+        tls::Error::Handshake(_) | tls::Error::Stream(_) => Unavailable::SecureConnection,
+        tls::Error::Abandoned
+        | tls::Error::Cloud(CloudError::Transport | CloudError::BodyTruncated) => {
+            Unavailable::Interrupted
+        }
+        tls::Error::Cloud(
+            CloudError::RequestTooLong
+            | CloudError::MalformedResponse
+            | CloudError::UnexpectedStatus(_)
+            | CloudError::ResponseTooLong
+            | CloudError::LengthRequired
+            | CloudError::UnsupportedTransferEncoding,
+        ) => Unavailable::ServerError,
     }
 }
 
@@ -2250,7 +2267,7 @@ async fn bring_up(
         );
         // Not `Refused`, because nothing was tried. A box without credentials
         // already played `ConfigError` when reading the card failed.
-        return Some(Unavailable::Unreachable);
+        return Some(Unavailable::NoNetwork);
     };
 
     let seed = net::seed();
@@ -2265,7 +2282,7 @@ async fn bring_up(
         Ok(pair) => pair,
         Err(e) => {
             esp_println::println!("teddiebox: net could not power the radio — {e:?}");
-            return Some(Unavailable::Unreachable);
+            return Some(Unavailable::JoinFailed);
         }
     };
     esp_println::println!(
@@ -2321,8 +2338,10 @@ async fn bring_up(
             net::release(session, link);
             return Some(if refused {
                 Unavailable::Refused
+            } else if net::network_absent(&e) {
+                Unavailable::NoNetwork
             } else {
-                Unavailable::Unreachable
+                Unavailable::JoinFailed
             });
         }
         Either::Second(Ok(net::JoinedWith::GivenKey)) if stored.is_some() => {}
@@ -2353,8 +2372,8 @@ async fn bring_up(
                 DHCP_TIMEOUT.as_secs()
             );
             net::release(session, link);
-            // The passphrase was right; the network is not answering.
-            return Some(Unavailable::Unreachable);
+            // The passphrase was right; the network gives no address.
+            return Some(Unavailable::NoAddress);
         }
         Either::Second(Either::First(())) => report_address(&stack),
     }
@@ -2687,7 +2706,9 @@ async fn serve_get(
     // reason: a wrong passphrase should not be announced as a network
     // fault.
     } else if transfer(|t| {
-        t.could_not_connect(Outcome::Failed(gave_up.unwrap_or(Unavailable::Unreachable)))
+        t.could_not_connect(Outcome::Failed(
+            gave_up.unwrap_or(Unavailable::ServerUnreachable),
+        ))
     }) {
         esp_println::println!("teddiebox: net would not come up for it");
     }
