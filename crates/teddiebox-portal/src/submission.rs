@@ -69,6 +69,8 @@ pub fn describe(trouble: teddiebox_config::ConfigError) -> &'static str {
         Truncated => "that config is longer than the box will read",
         NotText => "that is not text",
         EmptyUpdateUrl => "update_url is there but empty — give it a URL or remove it",
+        TooManyNetworks => "more than seven ssid lines — the box keeps seven networks",
+        PasswordWithoutSsid => "more password lines than ssid lines",
     }
 }
 

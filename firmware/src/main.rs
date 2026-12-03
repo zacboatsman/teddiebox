@@ -62,6 +62,7 @@ use teddiebox_board::{self as board, Gates, Rail};
 use teddiebox_console::CommandWatch;
 use teddiebox_core::crash::FaultBlink;
 use teddiebox_core::cue::Cue;
+use teddiebox_core::networks::join_order;
 use teddiebox_core::pipe::Pipe;
 use teddiebox_core::place::PendingPlace;
 use teddiebox_core::plate::{Placed, Settlement};
@@ -1117,14 +1118,16 @@ fn read_configuration_once(card: &storage::Mounted, done: &mut bool) {
     let mut buffer = [0u8; CONFIG_BUFFER];
     match card.read_config(&mut buffer) {
         Ok(config) => {
-            // The passphrase is never printed; its length is enough to spot
+            // A passphrase is never printed; its length is enough to spot
             // a truncated one.
-            esp_println::println!(
-                "teddiebox: config ssid {}, server {}, passphrase {} chars",
-                config.ssid,
-                config.server,
-                config.password.len()
-            );
+            for network in &config.networks {
+                esp_println::println!(
+                    "teddiebox: config ssid {}, passphrase {} chars",
+                    network.ssid,
+                    network.password.len()
+                );
+            }
+            esp_println::println!("teddiebox: config server {}", config.server);
             if inputs::INPUT_EVENTS
                 .try_send(volume_limits(&config))
                 .is_err()
@@ -2363,24 +2366,92 @@ async fn bring_up(
         return Some(Unavailable::NoNetwork);
     };
 
+    // The network joined last, or a lone one, without a scan; then, with
+    // several, the rest the radio hears, strongest first. The reason the last
+    // one tried gave is the one the box says.
+    let last = radio.last_joined();
+    let first = join_order(&config.networks, last.as_deref(), []);
+    let mut why = Unavailable::NoNetwork;
+    for &at in &first {
+        match connect(radio, &config, at, tls, schedule, stay_up).await {
+            Connection::Ended(outcome) => return outcome,
+            Connection::NotJoined(reason) => why = reason,
+        }
+    }
+    if config.networks.len() > 1 {
+        // Only saved networks are kept, so no others crowd one out.
+        let saved = |ap: &esp_radio::wifi::ap::AccessPointInfo| {
+            config
+                .networks
+                .iter()
+                .any(|n| n.ssid.as_str() == ap.ssid.as_str())
+        };
+        let mut heard: [_; SCAN_LIMIT] = core::array::from_fn(|_| Default::default());
+        let found = match select(radio.scan(&mut heard, saved), Timer::after(SCAN_TIMEOUT)).await {
+            Either::First(Ok(heard)) => heard.kept,
+            Either::First(Err(e)) => {
+                esp_println::println!("teddiebox: net scan failed — {e:?}");
+                0
+            }
+            Either::Second(()) => {
+                esp_println::println!("teddiebox: net scan took too long");
+                0
+            }
+        };
+        let heard = heard[..found]
+            .iter()
+            .map(|ap| (ap.ssid.as_str(), ap.signal_strength));
+        for at in join_order(&config.networks, None, heard) {
+            if first.contains(&at) {
+                continue;
+            }
+            match connect(radio, &config, at, tls, schedule, stay_up).await {
+                Connection::Ended(outcome) => return outcome,
+                Connection::NotJoined(reason) => why = reason,
+            }
+        }
+    }
+    Some(why)
+}
+
+/// How a try at one network went.
+enum Connection {
+    /// It did not join; the next network may.
+    NotJoined(Unavailable),
+    /// It joined, and this is how the connection ended: what [`bring_up`]
+    /// returns.
+    Ended(Option<Unavailable>),
+}
+
+/// Joins `config`'s network `at`, gets an address and serves requests until
+/// told to stop.
+async fn connect(
+    radio: &mut net::Radio<'_>,
+    config: &Config,
+    at: usize,
+    tls: Option<&tls::Client>,
+    schedule: &mut teddiebox_wifikey::schedule::Schedule,
+    stay_up: bool,
+) -> Connection {
+    let network = &config.networks[at];
     let seed = net::seed();
 
-    let stored = wifikey::key_for(&config.ssid, &config.password);
+    let stored = wifikey::key_for(&network.ssid, &network.password);
     let key = match &stored {
         Some(hex) => core::str::from_utf8(hex).expect("hex is ASCII"),
-        None => config.password.as_str(),
+        None => network.password.as_str(),
     };
 
-    let (mut session, mut link) = match radio.acquire(&config, key, seed) {
+    let (mut session, mut link) = match radio.acquire(network, key, seed) {
         Ok(pair) => pair,
         Err(e) => {
             esp_println::println!("teddiebox: net could not power the radio — {e:?}");
-            return Some(Unavailable::JoinFailed);
+            return Connection::Ended(Some(Unavailable::JoinFailed));
         }
     };
     esp_println::println!(
         "teddiebox: net associating with {}{}",
-        config.ssid,
+        network.ssid,
         if stored.is_some() {
             " using the stored key"
         } else {
@@ -2429,7 +2500,7 @@ async fn bring_up(
                 if refused { " — the passphrase" } else { "" }
             );
             net::release(session, link);
-            return Some(if refused {
+            return Connection::NotJoined(if refused {
                 Unavailable::Refused
             } else if net::network_absent(&e) {
                 Unavailable::NoNetwork
@@ -2444,7 +2515,7 @@ async fn bring_up(
             if stored.is_some() {
                 wifikey::forget();
             }
-            schedule.proved(config.ssid.as_bytes(), config.password.as_bytes());
+            schedule.proved(network.ssid.as_bytes(), network.password.as_bytes());
         }
     }
     esp_println::println!("teddiebox: net associated — asking for an address");
@@ -2466,7 +2537,7 @@ async fn bring_up(
             );
             net::release(session, link);
             // The passphrase was right; the network gives no address.
-            return Some(Unavailable::NoAddress);
+            return Connection::Ended(Some(Unavailable::NoAddress));
         }
         Either::Second(Either::First(())) => report_address(&stack),
     }
@@ -2475,7 +2546,7 @@ async fn bring_up(
     // the runner between requests would stall the connection.
     match select(
         link.run(),
-        serve_while_connected(&stack, tls, &config, stay_up),
+        serve_while_connected(&stack, tls, config, stay_up),
     )
     .await
     {
@@ -2486,7 +2557,7 @@ async fn bring_up(
     net::release(session, link);
     esp_println::println!("teddiebox: net down");
     // The connection worked. Any fetch result has already been reported.
-    None
+    Connection::Ended(None)
 }
 
 /// Asks the server how long a figure's story is, and posts the answer.
@@ -2713,7 +2784,7 @@ async fn scan_and_report(radio: &mut net::Radio<'_>) {
     // syntax will not build it.
     let mut seen: [_; SCAN_LIMIT] = core::array::from_fn(|_| Default::default());
 
-    match select(radio.scan(&mut seen), Timer::after(SCAN_TIMEOUT)).await {
+    match select(radio.scan(&mut seen, |_| true), Timer::after(SCAN_TIMEOUT)).await {
         Either::First(Ok(heard)) if heard.all == 0 => esp_println::println!(
             "teddiebox: net heard nothing — radio came up, no access point in range"
         ),

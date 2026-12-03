@@ -10,6 +10,7 @@ pub mod i2c;
 pub mod input;
 pub mod known_figures;
 mod led;
+pub mod networks;
 pub mod pipe;
 pub mod place;
 pub mod plate;
