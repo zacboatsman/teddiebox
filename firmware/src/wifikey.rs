@@ -177,6 +177,21 @@ pub fn forget() {
     critical_section::with(|cs| *STORED.borrow_ref_mut(cs) = None);
 }
 
+/// Removes the stored key from flash, for a factory reset.
+///
+/// Erasing the sector holds a critical section for about 300 ms; the box
+/// restarts right after.
+pub fn erase() {
+    forget();
+    match with_region(|region| region.erase(0, SECTOR)) {
+        Some(Ok(())) => esp_println::println!("teddiebox: wifikey erased"),
+        Some(Err(trouble)) => {
+            esp_println::println!("teddiebox: wifikey could not erase `{LABEL}` — {trouble:?}")
+        }
+        None => {}
+    }
+}
+
 /// One idle pass of the derivation, owned by the net task.
 ///
 /// Only runs for credentials a passphrase join has proven, and never while

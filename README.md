@@ -92,6 +92,17 @@ fast-forward. Each second it stays leaning, the story moves 40 KB, a few
 seconds, and a tone plays. Fast-forward does not go past the end. Like slaps,
 tilting only works while a story plays, and `tilt_and_tap = no` turns it off.
 
+### Ears held longer
+
+As on a stock box:
+
+| hold | the box |
+|---|---|
+| one ear for 3 s, no story playing | connects now and checks for an update, then plays the confirmation sound, or the cause's message from [When a story cannot be fetched](#when-a-story-cannot-be-fetched) |
+| both ears for 5 s | restarts into [setup mode](#changing-settings-without-an-sd-card-reader) |
+| both ears for 10 s, upside down, on battery | restarts, dropping settings changed at the serial console |
+| both ears for 10 s, upside down, on the charger | deletes `config.txt` and the stored WiFi key, then restarts into setup mode; stories and the CA stay |
+
 ### Trusted CA on the SD card
 
 Stock keeps the CA it trusts in flash, in the `assets` partition as
@@ -248,8 +259,8 @@ BIN_ADDR=0xf000 ./scripts/flash.sh`, where the file is the dump's bytes from
 
 ### Changing settings without an SD card reader
 
-1. Hold both ears while switching the box on, until the light turns on. The box
-   starts a WiFi network instead of playing. A bench image also enters setup
+1. Hold both ears for five seconds, or while switching the box on until the
+   light turns on. The box starts a WiFi network instead of playing. A bench image also enters setup
    mode on the console command `setup`.
 2. Join `teddiebox-setup` with passphrase `teddiebox`.
 3. Open <http://192.168.4.1/>. It shows `config.txt` for editing.

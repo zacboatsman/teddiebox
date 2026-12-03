@@ -199,6 +199,9 @@ const NET_GET: u8 = 6;
 /// the first figure placed finds a remembered access point, a set-up key and a
 /// session to resume. See [`tls::prime`].
 const NET_PRIME: u8 = 7;
+/// Join the network now, prime the connection and check for an update, and
+/// say how it went: the ear gesture's "connect now".
+const NET_CONNECT_NOW: u8 = 8;
 
 /// A figure's identifier and the token that authorises fetching its story.
 ///
@@ -876,6 +879,13 @@ const LANGUAGE: Language = match option_env!("TEDDIEBOX_LANGUAGE") {
     None => Language::German,
 };
 
+/// A restart the reducer asked for, carried out by the console loop, which
+/// owns the rails: [`RESTART_PLAIN`] or [`RESTART_INTO_SETUP`].
+static RESTART: AtomicU8 = AtomicU8::new(RESTART_NONE);
+const RESTART_NONE: u8 = 0;
+const RESTART_PLAIN: u8 = 1;
+const RESTART_INTO_SETUP: u8 = 2;
+
 /// A sound the box has decided to say about itself, as a file ID.
 ///
 /// `u32::MAX` means nothing pending, since `0` is the start-up jingle and
@@ -1380,6 +1390,44 @@ fn perform(action: Action, index: &CardIndex<'_>, token: Option<[u8; 32]>) {
                 battery::latch_pack_empty();
             }
             SHUTTING_DOWN.store(true, Ordering::Relaxed);
+        }
+
+        Action::ConnectNow => {
+            esp_println::println!("teddiebox: plate connecting now, as asked");
+            if NET_REQUEST
+                .compare_exchange(
+                    REQUEST_NONE,
+                    NET_CONNECT_NOW,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_err()
+            {
+                esp_println::println!("teddiebox: plate the network is busy — not connecting now");
+            }
+        }
+
+        Action::EnterSetup => {
+            esp_println::println!("teddiebox: plate restarting into setup");
+            RESTART.store(RESTART_INTO_SETUP, Ordering::Relaxed);
+        }
+
+        // The box keeps no settings beyond the card's; what the console
+        // changed lives in memory, so a restart puts them back.
+        Action::ResetSettings => {
+            esp_println::println!("teddiebox: plate putting the settings back to the card's");
+            RESTART.store(RESTART_PLAIN, Ordering::Relaxed);
+        }
+
+        // The plan's meaning for teddiebox: the card's config and the stored
+        // network key go; the stories and the CA stay; setup starts afresh.
+        Action::FactoryReset => {
+            esp_println::println!("teddiebox: plate resetting to factory settings");
+            if let Err(reason) = index.card().delete_config() {
+                esp_println::println!("teddiebox: plate {reason}");
+            }
+            wifikey::erase();
+            RESTART.store(RESTART_INTO_SETUP, Ordering::Relaxed);
         }
 
         // Any other action is not handled; print it.
@@ -2171,7 +2219,8 @@ async fn serve_get_while_connected(
 }
 
 /// Primes the TLS connection, if there is one, then checks for an update if
-/// the card names where to look.
+/// the card names where to look. Says why the connection could not be
+/// primed, for the ear gesture that asked to connect now.
 ///
 /// The one network task of every boot that starts with a box with no figure, so
 /// this is where the update check runs. A boot that starts with a figure on
@@ -2180,21 +2229,38 @@ async fn prime_while_connected(
     tls: Option<&tls::Client>,
     stack: &embassy_net::Stack<'_>,
     config: &Config,
-) {
+) -> Result<(), Unavailable> {
     let Some(tls) = tls else {
-        return;
+        return Err(Unavailable::SecureConnection);
     };
     let started = Instant::now();
-    match tls::prime(tls, stack, &config.server).await {
-        Ok(()) => esp_println::println!(
-            "teddiebox: net primed in {} ms",
-            started.elapsed().as_millis()
-        ),
-        Err(e) => esp_println::println!("teddiebox: net could not prime — {e:?}"),
-    }
+    let primed = match tls::prime(tls, stack, &config.server).await {
+        Ok(()) => {
+            esp_println::println!(
+                "teddiebox: net primed in {} ms",
+                started.elapsed().as_millis()
+            );
+            Ok(())
+        }
+        Err(e) => {
+            esp_println::println!("teddiebox: net could not prime — {e:?}");
+            Err(why_unavailable(&e))
+        }
+    };
     if let Some(update_url) = &config.update_url {
         update::check(tls, stack, update_url).await;
     }
+    primed
+}
+
+/// Asks for `sound`, unless another is already waiting.
+fn say(sound: Sound) {
+    let _ = SOUND_REQUEST.compare_exchange(
+        NO_SOUND,
+        sound.file(),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
 }
 
 /// Probes whether TLS works at all, if there's a context to try it with.
@@ -2214,7 +2280,7 @@ async fn probe_tls_while_connected(
     }
 }
 
-/// Serves `NET_GET`/`NET_PRIME`/`NET_TLS`/`NET_STATUS` requests while the
+/// Serves `NET_GET`/`NET_PRIME`/`NET_CONNECT_NOW`/`NET_TLS`/`NET_STATUS` requests while the
 /// stack is up, until told to stop.
 ///
 /// Runs beside the caller's `link.run()`: dropping the runner between
@@ -2240,8 +2306,14 @@ async fn serve_while_connected(
                 }
             }
 
-            NET_PRIME => {
-                prime_while_connected(tls, stack, config).await;
+            asked @ (NET_PRIME | NET_CONNECT_NOW) => {
+                let primed = prime_while_connected(tls, stack, config).await;
+                if asked == NET_CONNECT_NOW {
+                    say(match primed {
+                        Ok(()) => Sound::Confirmation,
+                        Err(why) => Sound::for_unavailable(why),
+                    });
+                }
                 // A figure placed while this ran uses this connection.
                 if !stay_up && NET_REQUEST.load(Ordering::Relaxed) != NET_GET {
                     break;
@@ -2747,23 +2819,23 @@ async fn net(
             NET_UP => {
                 let _ = bring_up(&mut radio, tls.as_ref(), &mut schedule, true).await;
             }
-            NET_PRIME => {
-                esp_println::println!("teddiebox: net coming up to prime the first ask");
+            asked @ (NET_PRIME | NET_CONNECT_NOW) => {
+                esp_println::println!("teddiebox: net coming up to prime the connection");
                 // Put back for `bring_up`'s loop to serve, as with a fetch.
-                NET_REQUEST.store(NET_PRIME, Ordering::Relaxed);
-                if bring_up(&mut radio, tls.as_ref(), &mut schedule, false)
-                    .await
-                    .is_some()
-                {
+                NET_REQUEST.store(asked, Ordering::Relaxed);
+                if let Some(why) = bring_up(&mut radio, tls.as_ref(), &mut schedule, false).await {
                     // It never reached the loop that serves the request. Only
-                    // the prime is dropped; a figure's request that replaced
-                    // it in the meantime stays queued.
+                    // this request is dropped; a figure's request that
+                    // replaced it in the meantime stays queued.
                     let _ = NET_REQUEST.compare_exchange(
-                        NET_PRIME,
+                        asked,
                         REQUEST_NONE,
                         Ordering::Relaxed,
                         Ordering::Relaxed,
                     );
+                    if asked == NET_CONNECT_NOW {
+                        say(Sound::for_unavailable(why));
+                    }
                 }
             }
             // These are served inside `bring_up` while connected; reaching
@@ -3292,6 +3364,16 @@ async fn main(spawner: Spawner) {
         // A sound the box wants to play, such as a warning. Started here,
         // because this loop controls the rails.
         start_pending_sound(&mut board, &mut gates);
+
+        // A restart the reducer asked for: a reset, a factory reset or setup.
+        let restart = RESTART.swap(RESTART_NONE, Ordering::Relaxed);
+        if restart != RESTART_NONE {
+            if restart == RESTART_INTO_SETUP {
+                setup::request();
+            }
+            codec::quieten_codec().await;
+            reboot(&mut board, &mut gates);
+        }
 
         // The box said it is turning off. Do it once the announcement has
         // finished.
