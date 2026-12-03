@@ -193,8 +193,7 @@ impl Playback {
     /// The story reached its end on its own.
     ///
     /// Unlike a lift, nothing is saved: a finished story is not paused, and
-    /// its saved position has just been cleared. Unlike `TrackFinished`, this
-    /// does not move to the next chapter.
+    /// its saved position has just been cleared.
     ///
     /// Only a playing story can end. A download in progress is left alone,
     /// because the sound that finished was something else.
