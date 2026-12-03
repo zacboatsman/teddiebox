@@ -162,10 +162,6 @@ blinks red for twenty seconds and sleeps. Press an ear to start it again.
 
 ## Missing compared to stock
 
-- **Telemetry.** Stock reports events to teddyCloud: figure placed or lifted,
-  ear presses, slaps, tilts, playback start and stop, charger in or out.
-  teddyCloud shows them as the box's live state and publishes them over MQTT.
-  teddiebox sends none of these.
 - **Updates over the air.** See [Updates over the air](#updates-over-the-air).
 
 ## Configuration
@@ -202,6 +198,7 @@ Options:
 | `led_brightness` | `on` | how bright the light settles while idle or playing: `on`, `dimmed` or `off` |
 | `tilt_and_tap` | `yes` | slapping the box skips chapters and leaning it seeks. `yes`/`no`, as for `ears_skip` |
 | `tap_forward` | `left` | which side's slap skips forward: `left` or `right` |
+| `telemetry` | `yes` | tells teddyCloud what happens to the box, as a stock box does: figures placed and lifted, what plays, ears, volume, slaps, tilts, charger and headphones. teddyCloud shows it live and publishes it over MQTT. Sent at the end of each connection the box makes anyway, so it never turns the radio on by itself; what does not fit 1.4 KB before then is dropped. `yes`/`no`, as for `ears_skip` |
 | `language` | `de` | which of the card's system sounds the box speaks: `de`, `en-gb`, `en-us` or `fr` |
 
 A file without `ssid` or `server` is rejected.
