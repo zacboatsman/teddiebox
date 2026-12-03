@@ -1,0 +1,113 @@
+embedded-sdmmc 0.10.0: report a volume's free space.
+
+Applied by scripts/vendor-embedded-sdmmc.sh. The library keeps FAT32's
+free-cluster count, read from the information sector at mount and updated as
+it allocates, but has no public way to read it. `VolumeManager::free_space`
+returns it, and the volume's size, in bytes. The box needs both to make room
+before a download, as stock firmware does.
+
+diff -ruN a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -93,6 +93,10 @@
+ path = "tests/directories.rs"
+ 
+ [[test]]
++name = "free_space"
++path = "tests/free_space.rs"
++
++[[test]]
+ name = "open_files"
+ path = "tests/open_files.rs"
+ 
+diff -ruN a/src/volume_mgr.rs b/src/volume_mgr.rs
+--- a/src/volume_mgr.rs
++++ b/src/volume_mgr.rs
+@@ -361,6 +361,25 @@
+         Err(Error::BadHandle)
+     }
+ 
++    /// The volume's free space and its size, in bytes.
++    ///
++    /// The free space is FAT32's information-sector count, kept up to date
++    /// by this library's own allocations since the volume was opened, and
++    /// written back whenever a file is flushed. `None` on FAT16, which has no
++    /// information sector, and when the sector holds no count.
++    pub fn free_space(&self, volume: RawVolume) -> Result<Option<(u64, u64)>, Error<D::Error>> {
++        let data = self.data.try_borrow().map_err(|_| Error::LockError)?;
++        let volume_idx = data.get_volume_by_id(volume)?;
++        match &data.open_volumes[volume_idx].volume_type {
++            VolumeType::Fat(fat) => {
++                let cluster = u64::from(fat.bytes_per_cluster());
++                Ok(fat
++                    .free_clusters_count
++                    .map(|free| (u64::from(free) * cluster, u64::from(fat.cluster_count) * cluster)))
++            }
++        }
++    }
++
+     /// Close a volume.
+     ///
+     /// You can't close it if there are any files or directories open on it.
+diff -ruN a/tests/free_space.rs b/tests/free_space.rs
+--- a/tests/free_space.rs
++++ b/tests/free_space.rs
+@@ -0,0 +1,58 @@
++//! The free space a volume reports, and that it survives the volume staying
++//! open. Added by teddiebox's vendoring; not upstream.
++
++use embedded_sdmmc::{Mode, VolumeIdx, VolumeManager};
++
++mod utils;
++
++type Manager = VolumeManager<utils::RamDisk<Vec<u8>>, utils::TestTimeSource, 4, 2, 1>;
++
++#[test]
++fn a_fat32_volume_reports_its_free_space_falling_as_a_file_grows() {
++    let disk = utils::make_block_device(utils::DISK_SOURCE).unwrap();
++    let volume_mgr: Manager = VolumeManager::new_with_limits(disk, utils::make_time_source(), 0xAA00_0000);
++    let volume = volume_mgr.open_raw_volume(VolumeIdx(1)).expect("open volume");
++    let (before, size) = volume_mgr.free_space(volume).unwrap().expect("a FAT32 count");
++    assert!(before <= size);
++
++    let root = volume_mgr.open_root_dir(volume).unwrap();
++    let file = volume_mgr
++        .open_file_in_dir(root, "GROW.BIN", Mode::ReadWriteCreate)
++        .unwrap();
++    volume_mgr.write(file, &vec![0xCC; 1024 * 1024]).unwrap();
++    volume_mgr.close_file(file).unwrap();
++
++    let (after, _) = volume_mgr.free_space(volume).unwrap().unwrap();
++    assert!(before - after >= 1024 * 1024, "{before} -> {after}");
++}
++
++#[test]
++fn a_fat16_volume_has_no_count() {
++    let disk = utils::make_block_device(utils::DISK_SOURCE).unwrap();
++    let volume_mgr: Manager = VolumeManager::new_with_limits(disk, utils::make_time_source(), 0xAA00_0000);
++    let volume = volume_mgr.open_raw_volume(VolumeIdx(0)).expect("open volume");
++
++    assert_eq!(volume_mgr.free_space(volume).unwrap(), None);
++}
++
++/// A box keeps its card open; the count must be on the card after a power
++/// cut. Flushing a file writes it back.
++#[test]
++fn the_count_after_a_flush_is_read_by_the_next_mount() {
++    let disk = utils::make_block_device(utils::DISK_SOURCE).unwrap();
++    let volume_mgr: Manager = VolumeManager::new_with_limits(disk, utils::make_time_source(), 0xAA00_0000);
++    let volume = volume_mgr.open_raw_volume(VolumeIdx(1)).unwrap();
++    let root = volume_mgr.open_root_dir(volume).unwrap();
++    let file = volume_mgr
++        .open_file_in_dir(root, "GROW.BIN", Mode::ReadWriteCreate)
++        .unwrap();
++    volume_mgr.write(file, &vec![0xCC; 1024 * 1024]).unwrap();
++    volume_mgr.close_file(file).unwrap();
++    let (written, _) = volume_mgr.free_space(volume).unwrap().unwrap();
++
++    // Not closed: the card is taken away as it is, as a power cut would.
++    let (disk, time) = volume_mgr.free();
++    let next: Manager = VolumeManager::new_with_limits(disk, time, 0xAA00_0000);
++    let volume = next.open_raw_volume(VolumeIdx(1)).unwrap();
++    assert_eq!(next.free_space(volume).unwrap().unwrap().0, written);
++}

@@ -164,6 +164,13 @@ mbedtls-rs = { path = "vendor/mbedtls-rs" }
 # https://github.com/smoltcp-rs/smoltcp/issues/1209
 smoltcp = { path = "vendor/smoltcp" }
 
+# embedded-sdmmc 0.10.0 keeps FAT32's free-cluster count but cannot report
+# it, and the box needs it to make room on the card before a download.
+# `scripts/vendor-embedded-sdmmc.sh` applies
+# `scripts/embedded-sdmmc-free-space.patch`, which adds
+# `VolumeManager::free_space`. Drop this line once a release can report it.
+embedded-sdmmc = { path = "vendor/embedded-sdmmc" }
+
 [profile.release]
 opt-level = "s"
 # Panic locations name source files, and without this they are absolute

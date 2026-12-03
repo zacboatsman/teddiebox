@@ -151,8 +151,9 @@ Follow [Conventional Commits](https://www.conventionalcommits.org/):
 - `cargo deny` and `cargo machete` are gates. Remove a dependency nothing uses.
 - Dependabot does not manage `firmware/Cargo.lock`. After a bump that touches
   it, run `cargo update -p <crate>` inside `firmware/`.
-- The patched copies of `mbedtls-rs`, `mbedtls-rs-sys` and `smoltcp` are
-  fetched by `scripts/vendor-*.sh`, not committed. `just vendor` runs them.
+- The patched copies of the crates `[patch.crates-io]` in `firmware/Cargo.toml`
+  names are fetched by `scripts/vendor-*.sh`, not committed. `just vendor` runs
+  them.
 
 ## Working on the box
 
