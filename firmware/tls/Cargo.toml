@@ -20,7 +20,8 @@ undocumented_unsafe_blocks = "warn"
 # The features describe the one handshake the server offers
 # (ECDHE-RSA-AES256-GCM-SHA384 over secp256r1, TLS 1.2), because all of this
 # is C code that must fit in flash next to the decoder. They are the whole of
-# mbedtls's configuration: the firmware adds only its chip backend.
+# mbedtls's configuration: the firmware adds only its chip backend, and
+# `tools/tls-heap` only `std`, so both build the same C.
 #
 # This list cannot remove anything: `mbedtls-rs` always enables `tls-core`,
 # `tls-server` and `tls-proto-tls13` in `mbedtls-rs-sys`, so TLS 1.3, the

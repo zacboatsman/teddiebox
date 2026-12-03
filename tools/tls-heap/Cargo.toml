@@ -1,0 +1,45 @@
+[package]
+name = "tls-heap"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# A separate workspace: it builds against the firmware's vendored mbedtls
+# crates, which only `firmware/` patches in, and runs as 32-bit ARM Linux
+# (`just tls-heap`), whose structure layout is the box's.
+[workspace]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[dependencies]
+teddiebox-tls = { path = "../../firmware/tls" }
+teddiebox-cloud = { path = "../../crates/teddiebox-cloud" }
+teddycloud-probe = { path = "../teddycloud-probe" }
+# `std` only: the configuration is `teddiebox-tls`'s, so the C is the box's.
+mbedtls-rs = { version = "0.3", default-features = false, features = ["std"] }
+# The allocator under esp-alloc's default heap (LLFF), at the version
+# `firmware/Cargo.lock` holds; the replay uses it to place the trace as the
+# box would.
+linked_list_allocator = { version = "=0.10.6", default-features = false }
+rand_core = { version = "0.10", default-features = false }
+getrandom = "0.3"
+embedded-io-async = { version = "0.7", features = ["std"] }
+pollster = "1.0"
+# mbedtls-rs guards its hooks with a critical section; on a host that is a
+# mutex.
+critical-section = { version = "1", features = ["std"] }
+
+[package.metadata.cargo-machete]
+ignored = ["critical-section"]
+
+[patch.crates-io]
+mbedtls-rs-sys = { path = "../../firmware/vendor/mbedtls-rs-sys" }
+mbedtls-rs = { path = "../../firmware/vendor/mbedtls-rs" }
+
+[profile.release]
+panic = "abort"

@@ -95,6 +95,9 @@ the code that passes it. Refactor after every green.
   `teddycloud`. `TEDDIEBOX_TEDDYCLOUD_ADDRESS` and
   `TEDDIEBOX_TEDDYCLOUD_CONTAINER` override them. Use the build your box will
   talk to. Not a gate.
+- `just tls-heap` measures how much heap mbedtls needs on the box, against
+  the same teddyCloud. Run it after changing the TLS client, its mbedtls
+  configuration or the vendored crates. Not a gate.
 
 ## Before committing
 
