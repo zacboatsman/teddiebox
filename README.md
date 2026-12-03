@@ -46,6 +46,10 @@ teddiebox remembers the position of every story, also across power-off.
   forward, the smaller one back.
 - **Slap the side** of the box: right side forward, left side back.
 
+As on a stock box, forward from the last chapter starts the first. Back starts
+the chapter again; within ten seconds of the last skip or of the story
+starting, it goes to the previous chapter, and from the first to the last.
+
 Volume changes when the ear is released, as on a stock box. Set `ears_skip = no`
 in `config.txt` to get stock ear behaviour: holding an ear does not skip, and
 slapping still does.

@@ -115,8 +115,12 @@ impl<'a> Motion<'a> {
             esp_println::println!("teddiebox: slap ignored, within refractory");
             return;
         }
-        self.last_slap = Some(Instant::now());
-        if inputs::INPUT_EVENTS.try_send(Event::Slap(side)).is_err() {
+        let now = Instant::now();
+        self.last_slap = Some(now);
+        if inputs::INPUT_EVENTS
+            .try_send(Event::Slap(side, now.as_millis()))
+            .is_err()
+        {
             esp_println::println!("teddiebox: input queue full, slap dropped");
         }
     }

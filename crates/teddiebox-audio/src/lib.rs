@@ -48,15 +48,6 @@ fn is_opus_header(packet: &[u8]) -> bool {
     packet.starts_with(b"OpusHead") || packet.starts_with(b"OpusTags")
 }
 
-/// Where a skip forward left the story.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Skip {
-    /// Now playing this chapter, zero-based.
-    To(usize),
-    /// There was no next chapter, so the story is over.
-    PastTheEnd,
-}
-
 /// The two blocks a [`TafDecoder`] works in, each [`PAGE_SIZE`] bytes: the file block being read
 /// and the packet being decoded.
 ///
@@ -147,27 +138,28 @@ impl<'b, S: PageSource, D: OpusDecode> TafDecoder<'b, S, D> {
         Ok(())
     }
 
-    /// Skips forward to the start of the following chapter.
-    ///
-    /// Returns [`Skip::PastTheEnd`] from the last chapter and does not move:
-    /// skipping past the last chapter means the story is finished, and the
-    /// caller ends it.
-    pub fn next_chapter(&mut self) -> Result<Skip, AudioError> {
-        let next = self.chapter() + 1;
-        if next >= self.chapter_count() {
-            return Ok(Skip::PastTheEnd);
-        }
+    /// Skips forward to the start of the following chapter, and from the last
+    /// chapter to the first, as stock firmware does. Returns the chapter now
+    /// playing, zero-based.
+    pub fn next_chapter(&mut self) -> Result<usize, AudioError> {
+        let next = (self.chapter() + 1) % self.chapter_count().max(1);
         self.seek_to_chapter(next)?;
-        Ok(Skip::To(next))
+        Ok(next)
     }
 
-    /// Skips back to the start of the previous chapter, or restarts the
-    /// current one if there is none.
-    ///
-    /// Restarts rather than doing nothing, because a control that does
-    /// nothing looks broken.
+    /// Goes back to the start of the chapter playing, and returns it.
+    pub fn restart_chapter(&mut self) -> Result<usize, AudioError> {
+        let chapter = self.chapter();
+        self.seek_to_chapter(chapter)?;
+        Ok(chapter)
+    }
+
+    /// Skips back to the start of the previous chapter, and from the first
+    /// chapter to the last, as stock firmware does. Returns the chapter
+    /// now playing, zero-based.
     pub fn previous_chapter(&mut self) -> Result<usize, AudioError> {
-        let previous = self.chapter().saturating_sub(1);
+        let count = self.chapter_count().max(1);
+        let previous = (self.chapter() + count - 1) % count;
         self.seek_to_chapter(previous)?;
         Ok(previous)
     }
@@ -376,13 +368,12 @@ mod tests {
         let skips = [(); 2].map(|_| (dec.next_chapter(), dec.chapter()));
 
         // Then
-        assert_eq!(skips, [(Ok(Skip::To(1)), 1), (Ok(Skip::To(2)), 2)]);
+        assert_eq!(skips, [(Ok(1), 1), (Ok(2), 2)]);
     }
 
-    /// Skipping forward from the last chapter ends the story, instead of
-    /// playing the last chapter again.
+    /// As stock firmware does.
     #[test]
-    fn there_is_no_chapter_after_the_last_one() {
+    fn skipping_forward_from_the_last_chapter_starts_the_first() {
         // Given
         let mut buffers = TafBuffers::new();
         let mut dec = chapters_decoder(&mut buffers);
@@ -392,8 +383,28 @@ mod tests {
         let skip = dec.next_chapter();
 
         // Then
-        assert_eq!(skip, Ok(Skip::PastTheEnd));
-        assert_eq!(dec.chapter(), 2, "a refused skip must not move the story");
+        assert_eq!(skip, Ok(0));
+        assert_eq!(dec.chapter(), 0);
+    }
+
+    #[test]
+    fn restarting_a_chapter_plays_it_from_its_first_packet() {
+        // Given: two packets into the second chapter
+        let expected = audio_packets(CHAPTERS, 1);
+        let mut buffers = TafBuffers::new();
+        let mut dec = chapters_decoder(&mut buffers);
+        let mut pcm = [0i16; MAX_FRAME_SAMPLES];
+        dec.seek_to_chapter(1).unwrap();
+        dec.next_frame(&mut pcm).unwrap();
+        dec.next_frame(&mut pcm).unwrap();
+
+        // When
+        let restarted = dec.restart_chapter();
+        dec.next_frame(&mut pcm).unwrap();
+
+        // Then
+        assert_eq!(restarted, Ok(1));
+        assert_eq!(dec.decoder.packets.last(), expected.first());
     }
 
     #[test]
@@ -411,30 +422,19 @@ mod tests {
         assert_eq!(dec.chapter(), 1);
     }
 
-    /// Going back from the first chapter restarts it, rather than doing
-    /// nothing.
+    /// As stock firmware does.
     #[test]
-    fn going_back_from_the_first_chapter_starts_it_again() {
-        // Given: three packets decoded, the last unlike the first
+    fn going_back_from_the_first_chapter_starts_the_last() {
+        // Given
         let mut buffers = TafBuffers::new();
         let mut dec = chapters_decoder(&mut buffers);
-        let mut pcm = [0i16; MAX_FRAME_SAMPLES];
-        for _ in 0..3 {
-            dec.next_frame(&mut pcm).unwrap();
-        }
-        let first = dec.decoder.packets[0].clone();
-        assert_ne!(
-            dec.decoder.packets[2], first,
-            "the fixture must have moved on, or this proves nothing"
-        );
 
         // When
         let back = dec.previous_chapter();
-        dec.next_frame(&mut pcm).unwrap();
 
         // Then
-        assert_eq!(back, Ok(0));
-        assert_eq!(dec.decoder.packets.last(), Some(&first));
+        assert_eq!(back, Ok(2));
+        assert_eq!(dec.chapter(), 2);
     }
 
     #[test]

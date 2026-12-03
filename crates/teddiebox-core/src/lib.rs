@@ -74,9 +74,10 @@ pub enum Event {
     Revalidated(TagUid, Freshness),
     /// Content for this tag could not be obtained, and why.
     ContentMissing(TagUid, Unavailable),
-    /// The box was slapped on one side. The accelerometer detects and latches
-    /// it, so this arrives once per slap, however late it is read.
-    Slap(Side),
+    /// The box was slapped on one side, at the time given. The accelerometer
+    /// detects and latches it, so this arrives once per slap, however late it
+    /// is read.
+    Slap(Side, Millis),
     /// The parental volume limit for each output: from the card, or from the
     /// server.
     VolumeLimits {
@@ -103,6 +104,8 @@ pub enum Action {
     SeekTo(Position),
     NextTrack,
     PrevTrack,
+    /// Play the chapter playing from its start.
+    RestartChapter,
     /// Where the sound should go. The firmware only mutes or unmutes the
     /// speaker. It does not change its own record of what is plugged in; only
     /// the headphone-detect code writes that.
@@ -136,6 +139,16 @@ pub enum Action {
     /// Play a short sound about a press, over whatever is playing.
     PlayCue(cue::Cue),
     PowerOff(PowerOffReason),
+}
+
+impl Action {
+    /// Whether playback goes somewhere new: a story starts, or a skip.
+    fn jumps(&self) -> bool {
+        matches!(
+            self,
+            Self::Play { .. } | Self::NextTrack | Self::PrevTrack | Self::RestartChapter
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -185,7 +198,15 @@ pub struct Core {
     externally_in_use: bool,
     /// Whether a held ear skips a chapter. See [`Core::note_ears_skip`].
     ears_skip: bool,
+    /// When playback last jumped: a story started, or a skip. A skip back
+    /// counts from it; see [`SKIP_BACK_WINDOW_S`].
+    last_jump: Option<Millis>,
 }
+
+/// A skip back up to this many whole seconds after the last jump goes to the
+/// previous chapter; a later one starts the chapter playing again. Stock
+/// firmware's `seconds_since(..) < 11`.
+const SKIP_BACK_WINDOW_S: Millis = 10;
 
 impl Core {
     pub fn new(config: CoreConfig) -> Self {
@@ -205,6 +226,7 @@ impl Core {
             announced_shutdown: false,
             asked_to_park: false,
             externally_in_use: false,
+            last_jump: None,
         }
     }
 
@@ -288,34 +310,57 @@ impl Core {
 
     pub fn handle<I: ContentIndex>(&mut self, event: Event, index: &I) -> Actions {
         let mut actions = Actions::new();
-        self.update_clock(event);
-        if self.dispatch(event, index, &mut actions) {
+        let at = self.time_of(event);
+        self.update_clock(event, at);
+        if self.dispatch(event, at, index, &mut actions) {
             self.refresh_led(&mut actions);
+        }
+        if actions.iter().any(Action::jumps) {
+            self.last_jump = Some(at);
         }
         actions
     }
 
-    /// Events with a timestamp use it; the others use the last tick, the
-    /// only clock the core has. Battery and charger events are not
-    /// activity: the box samples its battery even when unused, and counting
-    /// that would keep it awake forever.
-    fn update_clock(&mut self, event: Event) {
+    /// Events with a timestamp happened then; the others at the last tick,
+    /// the only clock the core has.
+    fn time_of(&self, event: Event) -> Millis {
         match event {
-            Event::Tick(now) => self.last_tick = now,
-            Event::EarDown(_, at) | Event::EarHeld(_, at) | Event::EarUp(_, at) => {
-                self.last_activity = at;
-            }
+            Event::Tick(at)
+            | Event::EarDown(_, at)
+            | Event::EarHeld(_, at)
+            | Event::EarUp(_, at)
+            | Event::Slap(_, at) => at,
             Event::TagPresent(_)
             | Event::TagAbsent
             | Event::ContentReady(_)
             | Event::Revalidated(..)
             | Event::ContentMissing(..)
             | Event::PlaybackEnded
-            | Event::Slap(_)
+            | Event::Headphones(_)
+            | Event::Battery { .. }
+            | Event::Charger(_)
+            | Event::VolumeLimits { .. } => self.last_tick,
+        }
+    }
+
+    /// Battery and charger events are not activity: the box samples its
+    /// battery even when unused, and counting that would keep it awake
+    /// forever.
+    fn update_clock(&mut self, event: Event, at: Millis) {
+        match event {
+            Event::Tick(now) => self.last_tick = now,
+            Event::EarDown(..)
+            | Event::EarHeld(..)
+            | Event::EarUp(..)
+            | Event::Slap(..)
+            | Event::TagPresent(_)
+            | Event::TagAbsent
+            | Event::ContentReady(_)
+            | Event::Revalidated(..)
+            | Event::ContentMissing(..)
+            | Event::PlaybackEnded
             // Somebody plugged or unplugged something, so this is activity.
-            | Event::Headphones(_) => {
-                self.last_activity = self.last_tick;
-            }
+            | Event::Headphones(_) => self.last_activity = at,
             Event::Battery { .. } | Event::Charger(_) | Event::VolumeLimits { .. } => {}
         }
     }
@@ -326,6 +371,7 @@ impl Core {
     fn dispatch<I: ContentIndex>(
         &mut self,
         event: Event,
+        at: Millis,
         index: &I,
         actions: &mut Actions,
     ) -> bool {
@@ -347,7 +393,7 @@ impl Core {
             Event::EarDown(ear, at) => self.handle_ear_down(ear, at),
             // A hold skips a chapter while the ear is still down. Only one
             // skip per press, however long the ear is held.
-            Event::EarHeld(ear, _) => return self.handle_ear_held(ear, actions),
+            Event::EarHeld(ear, at) => return self.handle_ear_held(ear, at, actions),
             Event::EarUp(ear, _) => return self.handle_ear_up(ear, actions),
 
             Event::TagPresent(tag) => extend(actions, self.playback.on_tag_present(tag, index)),
@@ -373,12 +419,12 @@ impl Core {
 
             Event::PlaybackEnded => extend(actions, self.playback.on_playback_ended()),
 
-            Event::Slap(side) => {
+            Event::Slap(side, _) => {
                 let _ = actions.push(match side {
                     // Left goes back, right goes forward, like media player
                     // controls. This matches the ears: the larger ear is on
                     // the right and also skips forward.
-                    Side::Left => Action::PrevTrack,
+                    Side::Left => self.skip_back(at),
                     Side::Right => Action::NextTrack,
                 });
             }
@@ -404,7 +450,7 @@ impl Core {
     /// Returns `false` if skipping is off, or the ear was already released or
     /// already used — nothing changed, so the caller should not refresh the
     /// LED either.
-    fn handle_ear_held(&mut self, ear: Ear, actions: &mut Actions) -> bool {
+    fn handle_ear_held(&mut self, ear: Ear, at: Millis, actions: &mut Actions) -> bool {
         if !self.ears_skip || self.ear_down[ear as usize].is_none() || self.ear_spent[ear as usize]
         {
             return false;
@@ -412,9 +458,23 @@ impl Core {
         self.ear_spent[ear as usize] = true;
         let _ = actions.push(match ear {
             Ear::Larger => Action::NextTrack,
-            Ear::Smaller => Action::PrevTrack,
+            Ear::Smaller => self.skip_back(at),
         });
         true
+    }
+
+    /// Back goes to the previous chapter soon after a jump, so pressing it
+    /// twice goes back a chapter; otherwise it starts the chapter playing
+    /// again.
+    fn skip_back(&self, at: Millis) -> Action {
+        let soon = self
+            .last_jump
+            .is_some_and(|jump| at.saturating_sub(jump) / 1_000 <= SKIP_BACK_WINDOW_S);
+        if soon {
+            Action::PrevTrack
+        } else {
+            Action::RestartChapter
+        }
     }
 
     /// Returns `false` for a release without a matching press, or one
@@ -936,6 +996,8 @@ mod tests {
         );
     }
 
+    /// Back starts the chapter playing again; see the skip-back tests for
+    /// when it goes to the previous one.
     #[test]
     fn a_long_press_on_the_left_ear_skips_backward() {
         // Given
@@ -945,7 +1007,7 @@ mod tests {
         let actions = hold(&mut c, Ear::Smaller, 0);
 
         // Then
-        assert!(contains(&actions, Action::PrevTrack));
+        assert!(contains(&actions, Action::RestartChapter), "{actions:?}");
     }
 
     #[test]
@@ -1320,22 +1382,22 @@ mod tests {
         let mut c = core();
 
         // When
-        let actions = c.handle(Event::Slap(Side::Right), &Index);
+        let actions = c.handle(Event::Slap(Side::Right, 0), &Index);
 
         // Then
         assert!(contains(&actions, Action::NextTrack));
     }
 
     #[test]
-    fn a_slap_on_the_left_goes_back_a_chapter() {
+    fn a_slap_on_the_left_skips_backward() {
         // Given
         let mut c = core();
 
         // When
-        let actions = c.handle(Event::Slap(Side::Left), &Index);
+        let actions = c.handle(Event::Slap(Side::Left, 0), &Index);
 
         // Then
-        assert!(contains(&actions, Action::PrevTrack));
+        assert!(contains(&actions, Action::RestartChapter), "{actions:?}");
     }
 
     /// The headphone socket does not switch the speaker off by itself, so the
@@ -1426,6 +1488,63 @@ mod tests {
         );
         assert_eq!(speaker, Volume(8));
         assert_eq!(c.volume(), Volume(6));
+    }
+
+    /// Stock firmware's rule: back goes to the previous chapter up to ten
+    /// whole seconds after the last skip.
+    #[test]
+    fn skipping_back_again_within_ten_seconds_goes_to_the_previous_chapter() {
+        // Given
+        let mut c = core();
+        hold(&mut c, Ear::Smaller, 60_000);
+
+        // When
+        let actions = hold(&mut c, Ear::Smaller, 70_999);
+
+        // Then
+        assert!(contains(&actions, Action::PrevTrack), "{actions:?}");
+    }
+
+    #[test]
+    fn skipping_back_eleven_seconds_after_a_skip_restarts_the_chapter() {
+        // Given
+        let mut c = core();
+        hold(&mut c, Ear::Smaller, 60_000);
+
+        // When
+        let actions = hold(&mut c, Ear::Smaller, 71_000);
+
+        // Then
+        assert!(contains(&actions, Action::RestartChapter), "{actions:?}");
+    }
+
+    #[test]
+    fn any_skip_counts_for_the_ten_seconds() {
+        // Given
+        let mut c = core();
+        c.handle(Event::Slap(Side::Right, 60_000), &Index);
+
+        // When
+        let actions = c.handle(Event::Slap(Side::Left, 69_000), &Index);
+
+        // Then
+        assert!(contains(&actions, Action::PrevTrack), "{actions:?}");
+    }
+
+    /// So back, just after placing a figure, goes to the chapter before the
+    /// one it resumed in.
+    #[test]
+    fn a_story_starting_counts_for_the_ten_seconds() {
+        // Given
+        let mut c = core();
+        c.handle(Event::Tick(60_000), &Index);
+        c.handle(Event::TagPresent(TAG), &Index);
+
+        // When
+        let actions = c.handle(Event::Slap(Side::Left, 65_000), &Index);
+
+        // Then
+        assert!(contains(&actions, Action::PrevTrack), "{actions:?}");
     }
 
     /// The volume changes with the output, or the headphones would start at
