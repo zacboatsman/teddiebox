@@ -15,6 +15,7 @@ mod outcome;
 mod reconcile;
 mod revalidate;
 mod sidecar;
+mod space;
 mod throttle;
 mod transfer;
 mod units;
@@ -25,12 +26,13 @@ pub use availability::{is_stock, playable_now};
 pub use cache::{
     decide, is_whole, place, revalidate, Cached, Decision, Freshness, Landing, Placement,
 };
-pub use content_path::{content_path, hex8, ContentPath};
+pub use content_path::{content_path, hex8, parse_hex8, ContentPath};
 pub use handshake::{CardSays, Handshake, Step, DEADLINE_MS, RETRY_MS};
 pub use outcome::{Outcome, Outcomes, Unavailable};
 pub use reconcile::{reconcile, Action, Mismatch};
 pub use revalidate::{is_stale, Answer, Asked, Revalidation, Settled, PATIENCE_MS, REMEMBERED};
 pub use sidecar::{Sidecar, MAX_SIDECAR};
+pub use space::{has_room, needs_room, Survey, ROOM_BELOW_PERCENT, ROOM_UNTIL_PERCENT};
 pub use throttle::{next_step, Continue, Throttle};
 pub use transfer::{Finished, Head, Plan, Transfer, Work};
 pub use units::{Bytes, Pages};

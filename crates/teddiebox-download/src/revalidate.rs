@@ -194,7 +194,11 @@ mod tests {
     use teddiebox_cloud::ETag;
 
     fn sidecar(length: u32) -> Sidecar {
-        Sidecar { length, etag: None }
+        Sidecar {
+            length,
+            etag: None,
+            order: None,
+        }
     }
 
     /// Real numbers: `1d2e3f50500304e0` is 37,912,939 bytes on the server and
@@ -258,6 +262,7 @@ mod tests {
         let with_etag = Sidecar {
             length: 4_096,
             etag: Some(ETag::try_from("\"v1\"").unwrap()),
+            order: None,
         };
 
         // When

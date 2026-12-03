@@ -88,6 +88,8 @@ test: vendor
     # The one change carried in the vendored smoltcp, under smoltcp's own
     # tests, so the patch cannot drift from what it claims.
     cargo test --quiet --manifest-path firmware/vendor/smoltcp/Cargo.toml --target-dir target/vendor-smoltcp --lib iface::neighbor
+    # The same for the vendored embedded-sdmmc's one change.
+    cargo test --quiet --manifest-path firmware/vendor/embedded-sdmmc/Cargo.toml --target-dir target/vendor-embedded-sdmmc --test free_space
 
 # The scripts' own self-tests
 #
@@ -153,8 +155,9 @@ firmware-release: vendor
 budget-diff base head:
     ./scripts/budget-diff.sh {{base}} {{head}}
 
-# firmware/Cargo.toml replaces three crates with patched copies of the
-# published ones (`mbedtls-rs-sys`, `mbedtls-rs` and `smoltcp`), and cargo
+# firmware/Cargo.toml replaces four crates with patched copies of the
+# published ones (`mbedtls-rs-sys`, `mbedtls-rs`, `smoltcp` and
+# `embedded-sdmmc`), and cargo
 # cannot parse the manifest until those copies exist. Every recipe that
 # builds firmware/ depends on this; it does nothing once they exist. The
 # reasons are beside each patch entry in firmware/Cargo.toml and at the top
@@ -165,6 +168,7 @@ vendor:
     ./scripts/vendor-mbedtls-rs-sys.sh
     ./scripts/vendor-mbedtls-rs.sh
     ./scripts/vendor-smoltcp.sh
+    ./scripts/vendor-embedded-sdmmc.sh
 
 # put the box in download mode, flash it, and start it again
 #

@@ -40,6 +40,17 @@ teddiebox remembers the position of every story, also across power-off.
 - A flat battery or a reset loses the position since the last write. Writing
   more often would wear the SD card.
 
+### Room on the card
+
+As on a stock box, a download that finds the card less than 10 % free first
+removes the oldest downloads, until 30 % is free.
+
+- Only stories the box downloaded itself go. System sounds and stories copied
+  onto the card are kept.
+- Nothing is removed while a story plays.
+- A FAT16 card keeps no count of its free space, so nothing is removed from
+  one.
+
 ### Chapter skip
 
 - **Hold an ear** for about half a second: the larger (right) ear skips
@@ -346,10 +357,11 @@ teddyCloud maintainers recommend.
   command list at boot.
 - `just console` opens an interactive session. Only one program can use the
   port, so `just flash` refuses while a console is open.
-- `firmware/vendor/` holds patched copies of `mbedtls-rs`, `mbedtls-rs-sys` and
-  `smoltcp`. It is gitignored. `just vendor` fetches and patches them, and every
-  build recipe runs it. Plain `cargo` in `firmware/` needs it run once first.
-  The patches and the reasons for them are in `scripts/vendor-*.sh`.
+- `firmware/vendor/` holds patched copies of the crates `[patch.crates-io]` in
+  `firmware/Cargo.toml` names. It is gitignored. `just vendor` fetches and
+  patches them, and every build recipe runs it. Plain `cargo` in `firmware/`
+  needs it run once first. The patches and the reasons for them are in
+  `scripts/vendor-*.sh`.
 - `HARDWARE.md` covers the board, the wiring and download mode.
 
 ### Use of LLMs

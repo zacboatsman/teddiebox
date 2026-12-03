@@ -3,8 +3,8 @@
 //! Reads stories under `CONTENT/` and writes downloaded audio there too, in
 //! the same layout, so a story the stock firmware fetched is not fetched
 //! again. A download's sidecar and saved position live under `CACHE/`, and
-//! those of stock stories next to them under `CONTENT/` (`.POS`). Also writes
-//! `CONFIG.TXT`.
+//! those of stock stories next to them under `CONTENT/` (`.POS`), with the
+//! download order in `CACHE/ORDER.TXT`. Also writes `CONFIG.TXT`.
 //!
 //! The `sd` walk checksums every file on the card, to compare with the same
 //! files read on a laptop by `scripts/sd-checksums.py`, which prints the same
@@ -34,8 +34,8 @@ use teddiebox_config::{Config, ConfigError};
 
 use batched_writes::BatchedWrites;
 use embedded_sdmmc::{
-    Block, Mode, RawDirectory, RawFile, SdCard, ShortFileName, TimeSource, Timestamp, VolumeIdx,
-    VolumeManager,
+    Block, Mode, RawDirectory, RawFile, RawVolume, SdCard, ShortFileName, TimeSource, Timestamp,
+    VolumeIdx, VolumeManager,
 };
 use esp_hal::delay::Delay;
 use esp_hal::gpio::Output;
@@ -44,6 +44,7 @@ use esp_hal::time::Rate;
 use static_cell::ConstStaticCell;
 use teddiebox_core::checksum::Crc32;
 use teddiebox_core::walk::{Action, Cursor, Found, MAX_DEPTH};
+use teddiebox_download::{hex8, parse_hex8, ContentPath, Sidecar, Survey, MAX_SIDECAR};
 use teddiebox_taf::{PageSource, PAGE_SIZE};
 
 /// Card initialisation runs at 400 kHz, which the SD specification requires
@@ -119,6 +120,9 @@ const TONIE_CONTENT_DIR: &str = "CONTENT";
 /// The same `<8 hex>/<8 hex>` layout as `CONTENT`. The stock firmware does not
 /// read it.
 const CACHE_DIR: &str = "CACHE";
+
+/// The next place in the download order: see [`Mounted::next_order`].
+const ORDER_FILE: &str = "ORDER.TXT";
 
 /// Where the card's copy of the certificate authority lives.
 ///
@@ -361,6 +365,7 @@ static RUN: ConstStaticCell<[Block; RUN_BLOCKS]> = ConstStaticCell::new(
 /// Its power rail is shared with the NFC reader, so it is not turned off.
 pub struct Mounted {
     volumes: Volumes,
+    volume: RawVolume,
     root: RawDirectory,
 }
 
@@ -407,7 +412,160 @@ impl Mounted {
             .open_root_dir(volume)
             .map_err(|_| "no root directory")?;
 
-        Ok(Self { volumes, root })
+        Ok(Self {
+            volumes,
+            volume,
+            root,
+        })
+    }
+
+    /// The card's free space and its size, in bytes, or `None` on a card that
+    /// keeps no count (FAT16).
+    pub fn free_space(&self) -> Option<(u64, u64)> {
+        self.volumes.free_space(self.volume).ok().flatten()
+    }
+
+    /// Feeds `survey` every story the box downloaded: each
+    /// `CACHE/<directory>/<file>.MET`, with the order its sidecar holds.
+    pub fn survey_downloads(&self, survey: &mut Survey) {
+        let Ok(cache) = self.volumes.open_dir(self.root, CACHE_DIR) else {
+            return;
+        };
+        let mut folders = 0;
+        while let Some(folder) = nth_entry(&self.volumes, cache, folders) {
+            folders += 1;
+            let Some(directory) = parse_hex8(folder.name.base_name()).filter(|_| folder.is_dir)
+            else {
+                continue;
+            };
+            let Ok(dir) = self.volumes.open_dir(cache, folder.name) else {
+                continue;
+            };
+            let mut files = 0;
+            while let Some(entry) = nth_entry(&self.volumes, dir, files) {
+                files += 1;
+                if entry.is_dir || entry.name.extension() != b"MET" {
+                    continue;
+                }
+                let Some(file) = parse_hex8(entry.name.base_name()) else {
+                    continue;
+                };
+                let order = self.read_order(dir, &entry.name);
+                survey.note(ContentPath { directory, file }, order);
+            }
+            let _ = self.volumes.close_dir(dir);
+        }
+        let _ = self.volumes.close_dir(cache);
+    }
+
+    /// The order in the sidecar `name` in `dir`, which is open.
+    fn read_order(&self, dir: RawDirectory, name: &ShortFileName) -> Option<u32> {
+        let file = self
+            .volumes
+            .open_file_in_dir(dir, name, Mode::ReadOnly)
+            .ok()?;
+        let mut buffer = [0u8; MAX_SIDECAR];
+        let read = self.volumes.read(file, &mut buffer).ok();
+        self.close_file(file);
+        let text = core::str::from_utf8(&buffer[..read?]).ok()?;
+        Sidecar::parse(text).ok()?.order
+    }
+
+    /// Removes a story the box downloaded: its audio under `CONTENT/`, then
+    /// its sidecar and place under `CACHE/`.
+    ///
+    /// In that order: should the box lose power part way, a sidecar left
+    /// without its audio is a download to fetch again, while audio left
+    /// without its sidecar would look copied by hand and never go.
+    pub fn remove_download(&self, path: ContentPath) -> Result<(), &'static str> {
+        let folder = hex8(path.directory);
+        let folder = core::str::from_utf8(&folder).map_err(|_| "the folder name is not text")?;
+        let stem = hex8(path.file);
+        let audio = core::str::from_utf8(&stem).map_err(|_| "the file name is not text")?;
+        let named = |extension: &[u8; 4]| {
+            let mut name = [0u8; 12];
+            name[..8].copy_from_slice(&stem);
+            name[8..].copy_from_slice(extension);
+            name
+        };
+
+        let content = self
+            .volumes
+            .open_dir(self.root, TONIE_CONTENT_DIR)
+            .map_err(|_| "there is no CONTENT directory")?;
+        let removed = self.delete_in(content, folder, audio.as_bytes());
+        let _ = self.volumes.close_dir(content);
+        removed?;
+
+        let cache = self
+            .volumes
+            .open_dir(self.root, CACHE_DIR)
+            .map_err(|_| "there is no CACHE directory")?;
+        let removed = self
+            .delete_in(cache, folder, &named(b".MET"))
+            .and_then(|()| self.delete_in(cache, folder, &named(b".POS")));
+        let _ = self.volumes.close_dir(cache);
+        removed
+    }
+
+    /// Deletes `parent/folder/name`; one that is not there is already gone.
+    fn delete_in(
+        &self,
+        parent: RawDirectory,
+        folder: &str,
+        name: &[u8],
+    ) -> Result<(), &'static str> {
+        let name = core::str::from_utf8(name).map_err(|_| "the file name is not text")?;
+        let dir = self
+            .volumes
+            .open_dir(parent, folder)
+            .map_err(|_| "the story's folder would not open")?;
+        let deleted = match self.volumes.delete_entry_in_dir(dir, name) {
+            Ok(()) | Err(embedded_sdmmc::Error::NotFound) => Ok(()),
+            Err(_) => Err("a file of the story would not delete"),
+        };
+        let _ = self.volumes.close_dir(dir);
+        deleted
+    }
+
+    /// The next place in the download order, from `CACHE/ORDER.TXT`, which
+    /// is advanced. A card without the file starts at 1, so downloads from
+    /// before it count as older.
+    pub fn next_order(&self) -> Result<u32, &'static str> {
+        let cache = self.open_or_make_dir(self.root, CACHE_DIR)?;
+        let outcome = self.advance_order(cache);
+        let _ = self.volumes.close_dir(cache);
+        outcome
+    }
+
+    fn advance_order(&self, cache: RawDirectory) -> Result<u32, &'static str> {
+        let mut buffer = [0u8; 12];
+        let order = match self
+            .volumes
+            .open_file_in_dir(cache, ORDER_FILE, Mode::ReadOnly)
+        {
+            Ok(file) => {
+                let read = self.volumes.read(file, &mut buffer).unwrap_or(0);
+                self.close_file(file);
+                core::str::from_utf8(&buffer[..read])
+                    .ok()
+                    .and_then(|text| text.trim().parse::<u32>().ok())
+                    .unwrap_or(1)
+            }
+            Err(_) => 1,
+        };
+        let mut text = teddiebox_core::heapless::String::<12>::new();
+        let _ = write!(text, "{}", order.saturating_add(1));
+        let file = self
+            .volumes
+            .open_file_in_dir(cache, ORDER_FILE, Mode::ReadWriteCreateOrTruncate)
+            .map_err(|_| "the download order would not open")?;
+        let written = self
+            .volumes
+            .write(file, text.as_bytes())
+            .map_err(|_| "the download order would not write");
+        self.close_file(file);
+        written.map(|()| order)
     }
 
     /// Checksums every file on the card.

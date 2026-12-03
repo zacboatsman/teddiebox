@@ -366,6 +366,7 @@ mod tests {
         Sidecar {
             length,
             etag: ETag::try_from("\"v1\"").ok(),
+            order: None,
         }
     }
 
@@ -500,6 +501,7 @@ mod tests {
         let sidecar = Sidecar {
             length: 4096,
             etag: None,
+            order: None,
         };
         let cached = Cached {
             sidecar: Some(sidecar),
