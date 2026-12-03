@@ -62,6 +62,7 @@ use teddiebox_core::pipe::Pipe;
 use teddiebox_core::place::PendingPlace;
 use teddiebox_core::plate::{Placed, Settlement};
 use teddiebox_core::position::{self, MAX_POSITION};
+use teddiebox_core::power;
 use teddiebox_core::sounds::{Language, Sound};
 use teddiebox_core::tone;
 
@@ -1288,7 +1289,7 @@ fn perform(action: Action, index: &CardIndex<'_>, token: Option<[u8; 32]>) {
             esp_println::println!(
                 "teddiebox: plate powering off — {}",
                 match reason {
-                    PowerOffReason::PackEmpty => "the battery is below the cutoff",
+                    PowerOffReason::PackEmpty => "the battery is critical",
                     PowerOffReason::Idle => "nothing has used the box",
                 }
             );
@@ -1301,6 +1302,9 @@ fn perform(action: Action, index: &CardIndex<'_>, token: Option<[u8; 32]>) {
             // and only `Finish::Ended` clears the story's place, so the place
             // survives the power-off.
             audio::STOP.store(true, Ordering::Relaxed);
+            if reason == PowerOffReason::PackEmpty {
+                battery::latch_pack_empty();
+            }
             SHUTTING_DOWN.store(true, Ordering::Relaxed);
         }
 
@@ -2774,35 +2778,53 @@ fn bring_up_media_and_nfc(
     }
 }
 
-/// On a wake with an empty battery, shows red and goes back to sleep before the
-/// codec, card, radio or jingle start. Speaking would draw near-full power
-/// for seconds on every ear press, draining the unprotected cells below the
-/// cutoff; red costs only milliamps.
-///
-/// Only on a wake from deep sleep. A cold boot on a flat battery still starts
-/// and announces the problem.
-async fn sleep_if_pack_empty_on_wake(
+/// Refuses to start on an empty battery, as stock firmware does: see
+/// [`power::may_start`]. Runs before the codec, card, radio or jingle start.
+/// Speaking would draw near-full power for seconds on every ear press, draining
+/// the unprotected cells; a blinking light costs only milliamps.
+async fn refuse_to_start_on_an_empty_pack(
     board: &mut BoardPins<'_>,
     gates: &mut Gates,
     rgb: Option<&led::Rgb<'_>>,
     lpwr: &mut Option<LPWR<'static>>,
 ) {
-    if reset_reason(Cpu::ProCpu) != Some(SocResetReason::CoreDeepSleep) {
+    let woken = reset_reason(Cpu::ProCpu) == Some(SocResetReason::CoreDeepSleep);
+    // Taken on every boot, so a cold boot clears it too.
+    let latched = battery::take_pack_empty_latch();
+    let charging = battery::charging().await;
+    let empty = battery::pack_says_empty().await;
+    if power::may_start(woken, latched, charging, empty.is_some()) {
         return;
     }
-    let Some(mv) = battery::pack_says_empty().await else {
-        return;
-    };
-    esp_println::println!("teddiebox: battery {mv} mV on wake — below the cutoff, going back");
-    if let Some(rgb) = rgb {
-        if let Ok(red) = gates.led(colour_for(LedState::BatteryCritical)) {
-            rgb.apply(&red, FULL_BRIGHTNESS);
-        }
+    match empty {
+        Some(mv) => esp_println::println!("teddiebox: battery {mv} mV — too low to start"),
+        None => esp_println::println!(
+            "teddiebox: the battery ran out last time — charge it before starting"
+        ),
     }
-    Timer::after(Duration::from_secs(2)).await;
+    blink_refusal(gates, rgb).await;
     go_dark(board, gates, rgb).await;
     if let Err(reason) = sleep_now(lpwr).await {
         esp_println::println!("teddiebox: sleep not armed — {reason}, carrying on awake");
+    }
+}
+
+/// Stock firmware's refusal: orange, on and
+/// off every 250 ms, for five seconds.
+async fn blink_refusal(gates: &mut Gates, rgb: Option<&led::Rgb<'_>>) {
+    let Some(rgb) = rgb else {
+        return;
+    };
+    for step in 0..20 {
+        let colour = if step % 2 == 0 {
+            colour_for(LedState::BatteryLow)
+        } else {
+            board::Colour::Off
+        };
+        if let Ok(shown) = gates.led(colour) {
+            rgb.apply(&shown, FULL_BRIGHTNESS);
+        }
+        Timer::after(Duration::from_millis(250)).await;
     }
 }
 
@@ -3124,7 +3146,7 @@ async fn main(spawner: Spawner) {
         since: Instant::now(),
     };
 
-    sleep_if_pack_empty_on_wake(&mut board, &mut gates, rgb.as_ref(), &mut lpwr).await;
+    refuse_to_start_on_an_empty_pack(&mut board, &mut gates, rgb.as_ref(), &mut lpwr).await;
 
     loop {
         update_led(rgb.as_ref(), &mut gates, &mut shown);

@@ -1,4 +1,5 @@
-//! Battery and charger sensing: the pins, and the charger's reading.
+//! Battery and charger sensing: the pins, the charger's reading, and whether
+//! the box may start on the battery it has.
 //!
 //! The battery is read through the ADC's own calibration and judged in
 //! [`crate::battery`]. The charger is only told present or absent here.
@@ -36,9 +37,98 @@ pub const fn charger_present(raw: u16) -> bool {
     raw > 3_000
 }
 
+/// The word that, in memory kept through deep sleep, says the box last
+/// powered off because its battery fell critical. An exact word, because
+/// that memory holds whatever it held after a power-on, and a stray value
+/// must not keep the box from starting.
+pub const PACK_EMPTY_LATCHED: u32 = 0x5041_434B;
+
+/// Whether the box may start, as stock firmware decides at boot.
+///
+/// `woken` is a wake from deep sleep, and `latched` that the box last powered
+/// off because the battery fell critical. `pack_empty` is that the pack reads
+/// below the critical threshold now.
+///
+/// The first wake after a critical shutdown is refused unless the charger is
+/// plugged in, whatever the pack reads: a rested pack reads higher than it
+/// holds. Any boot on a pack below the threshold is refused. The caller
+/// clears the latch on every boot, as stock does, so only that one wake is
+/// refused for it.
+pub const fn may_start(woken: bool, latched: bool, charging: bool, pack_empty: bool) -> bool {
+    let refused_once = woken && latched && !charging;
+    !(refused_once || pack_empty)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_wake_after_a_critical_shutdown_is_refused_off_the_charger() {
+        // Given: a pack that reads fine after resting
+        let (woken, latched, charging, pack_empty) = (true, true, false, false);
+
+        // When
+        let starts = may_start(woken, latched, charging, pack_empty);
+
+        // Then
+        assert!(!starts);
+    }
+
+    #[test]
+    fn the_first_wake_after_a_critical_shutdown_starts_on_the_charger() {
+        // Given
+        let (woken, latched, charging, pack_empty) = (true, true, true, false);
+
+        // When
+        let starts = may_start(woken, latched, charging, pack_empty);
+
+        // Then
+        assert!(starts);
+    }
+
+    /// Stock resets its settings on a cold boot, the latch with them.
+    #[test]
+    fn a_cold_boot_ignores_the_latch() {
+        // Given
+        let (woken, latched, charging, pack_empty) = (false, true, false, false);
+
+        // When
+        let starts = may_start(woken, latched, charging, pack_empty);
+
+        // Then
+        assert!(starts);
+    }
+
+    /// Stock refuses this on every boot, on the charger too.
+    #[test]
+    fn a_pack_reading_empty_is_refused_whatever_else_holds() {
+        // Given
+        let cases = [
+            (false, false, false),
+            (true, false, true),
+            (false, false, true),
+        ];
+
+        // When
+        let starts =
+            cases.map(|(woken, latched, charging)| may_start(woken, latched, charging, true));
+
+        // Then
+        assert_eq!(starts, [false; 3]);
+    }
+
+    #[test]
+    fn a_healthy_pack_starts() {
+        // Given
+        let (woken, latched, charging, pack_empty) = (true, false, false, false);
+
+        // When
+        let starts = may_start(woken, latched, charging, pack_empty);
+
+        // Then
+        assert!(starts);
+    }
 
     /// Real readings from the box, not derived from `charger_mv`.
     #[test]

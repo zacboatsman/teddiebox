@@ -51,6 +51,7 @@ pub(crate) async fn sense(
 
         let charger_raw = adc.read_blocking(&mut charger);
         let charging = power::charger_present(charger_raw);
+        CHARGING.store(charging, Ordering::Relaxed);
         // Not while the reader's field is on, as stock firmware reads it: the
         // field draws on the battery.
         let adc_mv = {
@@ -121,6 +122,43 @@ pub(crate) async fn sense(
 
         Timer::after(SAMPLE_EVERY).await;
     }
+}
+
+/// Whether the charger was plugged in at the most recent sample.
+static CHARGING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the charger is plugged in, once the first sample says.
+///
+/// Waits at most a second, against a sense task that samples at once when
+/// it starts; without an answer, the charger counts as absent.
+pub(crate) async fn charging() -> bool {
+    for _ in 0..20 {
+        if PACK_SAMPLES.load(Ordering::Relaxed) > 0 {
+            return CHARGING.load(Ordering::Relaxed);
+        }
+        Timer::after(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+/// Set when the box powers off because the battery fell critical, and read
+/// by the next boot: see [`power::may_start`]. Kept through deep sleep.
+///
+/// `portable_atomic`'s, which esp-hal can keep in persistent memory.
+#[esp_hal::ram(unstable(rtc_fast, persistent))]
+static PACK_EMPTY: portable_atomic::AtomicU32 = portable_atomic::AtomicU32::new(0);
+
+/// Records that the box is powering off because the battery fell critical.
+pub(crate) fn latch_pack_empty() {
+    PACK_EMPTY.store(power::PACK_EMPTY_LATCHED, Ordering::Relaxed);
+}
+
+/// Whether the box last powered off because the battery fell critical.
+///
+/// Clears the latch, so only this boot answers it, as stock firmware clears
+/// it.
+pub(crate) fn take_pack_empty_latch() -> bool {
+    PACK_EMPTY.swap(0, Ordering::Relaxed) == power::PACK_EMPTY_LATCHED
 }
 
 /// The most recent single reading of the pack, in millivolts, and how many
