@@ -79,6 +79,9 @@ pub enum Event {
     /// detects and latches it, so this arrives once per slap, however late it
     /// is read.
     Slap(Side, Millis),
+    /// The box leans to one side, at the time given. Sent about once a
+    /// second for as long as it leans.
+    Tilt(Side, Millis),
     /// The parental volume limit for each output: from the card, or from the
     /// server.
     VolumeLimits {
@@ -108,6 +111,10 @@ pub enum Action {
     PrevTrack,
     /// Play the chapter playing from its start.
     RestartChapter,
+    /// Move the story back a little; see `teddiebox_audio::SEEK_PAGES`.
+    Rewind,
+    /// Move the story on a little, if it is long enough.
+    FastForward,
     /// Where the sound should go. The firmware only mutes or unmutes the
     /// speaker. It does not change its own record of what is plugged in; only
     /// the headphone-detect code writes that.
@@ -203,7 +210,7 @@ pub struct Core {
     /// When playback last jumped: a story started, or a skip. A skip back
     /// counts from it; see [`SKIP_BACK_WINDOW_S`].
     last_jump: Option<Millis>,
-    /// What slaps do. See [`Core::note_tilt_and_tap`].
+    /// What slaps and tilts do. See [`Core::note_tilt_and_tap`].
     tilt_and_tap: TiltAndTap,
     /// When a plug last went in or came out; see [`HEADPHONE_SLAP_GUARD_MS`].
     headphones_changed: Option<Millis>,
@@ -213,10 +220,10 @@ pub struct Core {
 /// the plug jolts the box. Stock firmware's 2 s.
 const HEADPHONE_SLAP_GUARD_MS: Millis = 2_000;
 
-/// What slaps do: stock's "Tilt and tap" settings.
+/// What slaps and tilts do: stock's "Tilt and tap" settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TiltAndTap {
-    /// Whether slaps skip chapters at all.
+    /// Whether slaps and tilts do anything at all.
     pub enabled: bool,
     /// The side whose slap skips forward; the other skips back.
     pub forward: Side,
@@ -334,7 +341,7 @@ impl Core {
         self.ears_skip = skips;
     }
 
-    /// Sets what slaps do (settings on the card).
+    /// Sets what slaps and tilts do (settings on the card).
     pub fn note_tilt_and_tap(&mut self, settings: TiltAndTap) {
         self.tilt_and_tap = settings;
     }
@@ -377,6 +384,7 @@ impl Core {
             | Event::EarHeld(_, at)
             | Event::EarUp(_, at)
             | Event::Slap(_, at)
+            | Event::Tilt(_, at)
             | Event::Headphones(_, at) => at,
             Event::TagPresent(_)
             | Event::TagAbsent
@@ -400,6 +408,7 @@ impl Core {
             | Event::EarHeld(..)
             | Event::EarUp(..)
             | Event::Slap(..)
+            | Event::Tilt(..)
             | Event::TagPresent(_)
             | Event::TagAbsent
             | Event::ContentReady(_)
@@ -467,6 +476,7 @@ impl Core {
             Event::PlaybackEnded => extend(actions, self.playback.on_playback_ended()),
 
             Event::Slap(side, _) => return self.handle_slap(side, at, actions),
+            Event::Tilt(side, _) => return self.handle_tilt(side, actions),
 
             // Change the output and its volume, nothing else. The story keeps
             // playing, so a child who pulls the plug does not lose their
@@ -505,11 +515,10 @@ impl Core {
     /// Returns `false` if slaps are off, no story is playing, or the slap
     /// came just after a headphone change: nothing changed.
     fn handle_slap(&mut self, side: Side, at: Millis, actions: &mut Actions) -> bool {
-        let playing = self.playback.kind() == PlaybackKind::Playing;
         let jolted = self
             .headphones_changed
             .is_some_and(|changed| at < changed + HEADPHONE_SLAP_GUARD_MS);
-        if !self.tilt_and_tap.enabled || !playing || jolted {
+        if !self.tilt_and_tap_acts() || jolted {
             return false;
         }
         let _ = actions.push(if side == self.tilt_and_tap.forward {
@@ -518,6 +527,26 @@ impl Core {
             self.skip_back(at)
         });
         true
+    }
+
+    /// Left rewinds and right fast-forwards, as on stock, whichever way
+    /// `tap_forward` turns the slaps. Returns `false` if tilts are off or no
+    /// story is playing: nothing changed.
+    fn handle_tilt(&mut self, side: Side, actions: &mut Actions) -> bool {
+        if !self.tilt_and_tap_acts() {
+            return false;
+        }
+        let _ = actions.push(match side {
+            Side::Left => Action::Rewind,
+            Side::Right => Action::FastForward,
+        });
+        true
+    }
+
+    /// Whether a slap or tilt does anything now: the setting is on and a
+    /// story is playing, as stock firmware requires.
+    fn tilt_and_tap_acts(&self) -> bool {
+        self.tilt_and_tap.enabled && self.playback.kind() == PlaybackKind::Playing
     }
 
     /// Back goes to the previous chapter soon after a jump, so pressing it
@@ -1558,6 +1587,105 @@ mod tests {
 
         // Then
         assert!(contains(&actions, Action::NextTrack), "{actions:?}");
+    }
+
+    /// Stock firmware's tilt classes 1 and 2.
+    #[test]
+    fn leaning_the_box_to_the_left_rewinds() {
+        // Given
+        let mut c = playing();
+
+        // When
+        let actions = c.handle(Event::Tilt(Side::Left, 0), &Index);
+
+        // Then
+        assert!(contains(&actions, Action::Rewind), "{actions:?}");
+    }
+
+    #[test]
+    fn leaning_the_box_to_the_right_fast_forwards() {
+        // Given
+        let mut c = playing();
+
+        // When
+        let actions = c.handle(Event::Tilt(Side::Right, 0), &Index);
+
+        // Then
+        assert!(contains(&actions, Action::FastForward), "{actions:?}");
+    }
+
+    #[test]
+    fn a_tilt_with_nothing_playing_does_nothing() {
+        // Given
+        let mut c = core();
+
+        // When
+        let actions = c.handle(Event::Tilt(Side::Left, 0), &Index);
+
+        // Then
+        assert!(actions.is_empty(), "{actions:?}");
+    }
+
+    #[test]
+    fn tilts_do_nothing_with_tilt_and_tap_off() {
+        // Given
+        let mut c = playing();
+        c.note_tilt_and_tap(TiltAndTap {
+            enabled: false,
+            ..TiltAndTap::STOCK
+        });
+
+        // When
+        let actions = c.handle(Event::Tilt(Side::Left, 0), &Index);
+
+        // Then
+        assert!(actions.is_empty(), "{actions:?}");
+    }
+
+    /// As on stock, `tap_forward` swaps the slaps only.
+    #[test]
+    fn swapping_the_slaps_leaves_the_tilts_alone() {
+        // Given
+        let mut c = playing();
+        c.note_tilt_and_tap(TiltAndTap {
+            forward: Side::Right,
+            ..TiltAndTap::STOCK
+        });
+
+        // When
+        let actions = c.handle(Event::Tilt(Side::Left, 0), &Index);
+
+        // Then
+        assert!(contains(&actions, Action::Rewind), "{actions:?}");
+    }
+
+    /// Stock's headphone guard is on slaps only.
+    #[test]
+    fn a_tilt_just_after_a_headphone_change_seeks() {
+        // Given
+        let mut c = playing();
+        c.handle(Event::Headphones(true, 10_000), &Index);
+
+        // When
+        let actions = c.handle(Event::Tilt(Side::Right, 10_500), &Index);
+
+        // Then
+        assert!(contains(&actions, Action::FastForward), "{actions:?}");
+    }
+
+    /// A seek is not a jump, as on stock: back after one still restarts the
+    /// chapter.
+    #[test]
+    fn a_seek_does_not_count_for_the_ten_seconds() {
+        // Given
+        let mut c = playing();
+        c.handle(Event::Tilt(Side::Right, 60_000), &Index);
+
+        // When
+        let actions = c.handle(Event::Slap(Side::Right, 61_000), &Index);
+
+        // Then
+        assert!(contains(&actions, Action::RestartChapter), "{actions:?}");
     }
 
     #[test]

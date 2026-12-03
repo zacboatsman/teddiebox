@@ -57,6 +57,13 @@ Volume changes when the ear is released, as on a stock box. Set `ears_skip = no`
 in `config.txt` to get stock ear behaviour: holding an ear does not skip, and
 slapping still does.
 
+### Rewind and fast-forward
+
+As on a stock box, lean the box to the left to rewind and to the right to
+fast-forward. Each second it stays leaning, the story moves 40 KB, a few
+seconds, and a tone plays. Fast-forward does not go past the end. Like slaps,
+tilting only works while a story plays, and `tilt_and_tap = no` turns it off.
+
 ### Trusted CA on the SD card
 
 Stock keeps the CA it trusts in flash, in the `assets` partition as
@@ -100,8 +107,6 @@ fully lit.
 
 ## Missing compared to stock
 
-- **Rewind and fast-forward by tilting.** Tilting does nothing. Only whole
-  chapters can be skipped.
 - **Telemetry.** Stock reports events to teddyCloud: figure placed or lifted,
   ear presses, slaps, tilts, playback start and stop, charger in or out.
   teddyCloud shows them as the box's live state and publishes them over MQTT.
@@ -143,7 +148,7 @@ Options:
 | `speaker_volume_limit` | `3` | loudest speaker volume, `0` to `3`: the steps up to 6, 9, 12 or all 15 |
 | `headphone_volume_limit` | `3` | the same for headphones |
 | `led_brightness` | `on` | how bright the light settles while idle or playing: `on`, `dimmed` or `off` |
-| `tilt_and_tap` | `yes` | slapping the box skips chapters. `yes`/`no`, as for `ears_skip` |
+| `tilt_and_tap` | `yes` | slapping the box skips chapters and leaning it seeks. `yes`/`no`, as for `ears_skip` |
 | `tap_forward` | `left` | which side's slap skips forward: `left` or `right` |
 
 A file without `ssid` or `server` is rejected.

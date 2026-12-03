@@ -21,7 +21,7 @@ use teddiebox_core::cushion::Cushion;
 use teddiebox_core::wav::{WavError, WavFormat};
 use teddiebox_core::Position;
 
-use teddiebox_audio::{LibOpus, OpusState, TafBuffers, TafDecoder, MAX_FRAME_SAMPLES};
+use teddiebox_audio::{AudioError, LibOpus, OpusState, TafBuffers, TafDecoder, MAX_FRAME_SAMPLES};
 
 use crate::storage::{page_read_times, CardPages, Mounted};
 use crate::BENCH;
@@ -353,11 +353,12 @@ impl From<bool> for Finish {
     }
 }
 
-/// Set to ask whatever is playing to move to a chapter's start at the next
-/// frame: [`SKIP_NEXT`], [`SKIP_PREVIOUS`] or [`SKIP_RESTART`].
+/// Set to ask whatever is playing to move at the next frame: to a chapter's
+/// start with [`SKIP_NEXT`], [`SKIP_PREVIOUS`] or [`SKIP_RESTART`], or a
+/// little back or on with [`SKIP_REWIND`] or [`SKIP_FAST_FORWARD`].
 ///
-/// Read by the playback loop, like [`STOP`], and set by whoever decides a
-/// chapter should change. This module does not know about ears.
+/// Read by the playback loop, like [`STOP`], and set by whoever decides the
+/// story should move. This module does not know about ears.
 ///
 /// The last request wins; requests do not add up. A held ear takes over half
 /// a second to recognise and a frame is 60 ms, so each request is read before
@@ -368,6 +369,8 @@ pub const SKIP_NONE: u8 = 0;
 pub const SKIP_NEXT: u8 = 1;
 pub const SKIP_PREVIOUS: u8 = 2;
 pub const SKIP_RESTART: u8 = 3;
+pub const SKIP_REWIND: u8 = 4;
+pub const SKIP_FAST_FORWARD: u8 = 5;
 
 /// A cue waiting to sound: [`CUE_NONE`], or a [`Cue::code`].
 ///
@@ -639,11 +642,14 @@ fn handle_skip(
     decoder: &mut TafDecoder<'_, CardPages<'_>, LibOpus<'_>>,
     pending: &mut core::ops::Range<usize>,
     instead: &mut Option<CueSamples>,
+    over: &mut Option<CueSamples>,
 ) {
     let (moved, cue) = match SKIP.swap(SKIP_NONE, Ordering::Relaxed) {
         SKIP_NEXT => (decoder.next_chapter(), Cue::SkipForward),
         SKIP_PREVIOUS => (decoder.previous_chapter(), Cue::SkipBack),
         SKIP_RESTART => (decoder.restart_chapter(), Cue::SkipBack),
+        SKIP_REWIND => return seeked(decoder.rewind().map(Some), Cue::Rewind, over),
+        SKIP_FAST_FORWARD => return seeked(decoder.fast_forward(), Cue::FastForward, over),
         _ => return,
     };
     match moved {
@@ -654,6 +660,21 @@ fn handle_skip(
         }
         Err(_) => esp_println::println!("teddiebox: taf could not skip"),
     }
+}
+
+/// A seek's tone plays over the story, as stock's codec beep does, and also
+/// when the story was too short to move on, as on stock. The partly pushed
+/// frame is kept: the frames after it come from the new place.
+fn seeked(moved: Result<Option<u32>, AudioError>, cue: Cue, over: &mut Option<CueSamples>) {
+    match moved {
+        Ok(Some(page)) => esp_println::println!("teddiebox: taf seeked to page {page}"),
+        Ok(None) => esp_println::println!("teddiebox: taf too short to seek on"),
+        Err(_) => {
+            esp_println::println!("teddiebox: taf could not seek");
+            return;
+        }
+    }
+    *over = Some(cue.samples());
 }
 
 /// The bench-only progress line, printed at most once per `LOG_EVERY`.
@@ -1035,7 +1056,7 @@ async fn play_taf_inner(
 
         // Checked after the stop, so a skip does not happen in a story that
         // is about to stop.
-        handle_skip(&mut decoder, &mut pending, &mut instead);
+        handle_skip(&mut decoder, &mut pending, &mut instead, &mut over);
         if let Some(cue) = take_cue() {
             over = Some(cue.samples());
         }
