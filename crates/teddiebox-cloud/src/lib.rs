@@ -2,6 +2,7 @@
 
 //! Client for a LAN-local teddyCloud server.
 
+pub mod freshness;
 pub mod request;
 pub mod response;
 pub mod stream;
