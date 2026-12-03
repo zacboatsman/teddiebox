@@ -60,6 +60,8 @@ pub fn bus_config() -> SpiConfig {
 
 pub struct Reader {
     trf: Trf7962a<Device, Delay, Input<'static>>,
+    /// Whether the field is on and settled.
+    field: bool,
 }
 
 impl Reader {
@@ -132,7 +134,8 @@ impl Reader {
             );
         }
 
-        Ok(Self { trf })
+        // `init_iso15693` put the field on and waited for it.
+        Ok(Self { trf, field: true })
     }
 
     /// Reads whatever is on the box, if it answers without unlocking.
@@ -154,13 +157,39 @@ impl Reader {
         }
     }
 
-    /// Turns the reader's own field off, or back on.
+    /// Puts the field on, if it is off, and waits until a tag can answer.
+    ///
+    /// Waits with a timer rather than the driver's blocking delay, so the
+    /// audio keeps going meanwhile.
+    pub async fn field_on(&mut self) {
+        if self.field {
+            return;
+        }
+        if self.trf.field_on().is_err() {
+            esp_println::println!("teddiebox: nfc could not put the field on");
+            return;
+        }
+        Timer::after(Duration::from_millis(u64::from(trf7962a::FIELD_SETTLE_MS))).await;
+        self.field = true;
+    }
+
+    /// Takes the field away, as stock firmware does after each
+    /// poll: a figure on the box is locked again, and the field
+    /// costs power.
+    pub fn field_off(&mut self) {
+        if self.trf.field_off().is_err() {
+            esp_println::println!("teddiebox: nfc could not take the field away");
+        }
+        self.field = false;
+    }
+
+    /// Takes the reader's own field away and listens.
     ///
     /// With the field off, register 0x0F reports the RF amplitude *arriving*
     /// at the antenna (SLOS757C Table 6-18: "RF amplitude during RF-off
     /// state"). This can check whether the antenna is connected, without a
-    /// tag.
-    pub fn set_field(&mut self, on: bool) {
+    /// tag. [`field_on`](Self::field_on) ends it.
+    pub fn listen(&mut self) {
         // Not just clearing rf_on: bit 5 is "transmitter on, receivers on"
         // (SLOS757C Table 6-2), so clearing it also turns the receiver off.
         // Bit 1, `rec_on`, is for this case: "receiver activated for external
@@ -170,18 +199,14 @@ impl Reader {
         // driver's constant.
         const SUPPLY: u8 = 0x01;
         let listen = REC_ON | (trf7962a::regs::CHIP_STATUS_RF_ON & SUPPLY);
-        let value = if on {
-            trf7962a::regs::CHIP_STATUS_RF_ON
-        } else {
-            listen
-        };
         if self
             .trf
-            .write_register(trf7962a::regs::CHIP_STATUS_CONTROL, value)
+            .write_register(trf7962a::regs::CHIP_STATUS_CONTROL, listen)
             .is_err()
         {
             esp_println::println!("teddiebox: nfc could not change the field");
         }
+        self.field = false;
     }
 
     /// The RSSI register's signal bits, with the oscillator flag masked off.
@@ -690,13 +715,13 @@ async fn probe_antenna(reader: &mut Reader) {
         "teddiebox: nfc listening for an external field for 6 s — \
          hold an NFC phone against the box"
     );
-    reader.set_field(false);
+    reader.listen();
     let mut peak = 0u8;
     for _ in 0..60 {
         peak = peak.max(reader.rssi());
         Timer::after(Duration::from_millis(100)).await;
     }
-    reader.set_field(true);
+    reader.field_on().await;
     if peak == 0 {
         esp_println::println!("teddiebox: nfc heard nothing at all — the antenna is not coupled");
     } else {
@@ -717,16 +742,21 @@ fn with_password(action: impl FnOnce(u32)) {
 }
 
 impl PlateReader for Reader {
-    fn identify(&mut self) -> Option<[u8; 8]> {
-        Reader::identify(self)
-    }
-
     fn tag_present(&mut self) -> bool {
         Reader::tag_present(self)
     }
 
+    fn answers(&mut self, uid: &[u8; 8]) -> bool {
+        // A bus error counts as "not there", as for `tag_present`.
+        self.trf.tag_answers(uid).unwrap_or(false)
+    }
+
     fn inventory_unlocked(&mut self, password: u32) -> Option<[u8; 8]> {
         Reader::inventory_unlocked(self, password)
+    }
+
+    fn read_token(&mut self, uid: &[u8; 8]) -> Option<[u8; 32]> {
+        Reader::read_token(self, uid)
     }
 }
 
@@ -735,8 +765,7 @@ impl PlateReader for Reader {
 /// The decision — which request is due, which request is cheapest, and what
 /// a run of misses means — is [`PlatePoll::poll`], host-tested in
 /// `teddiebox-core`. This only prints what it reports and, on an arrival,
-/// reads the token: that call is unconditional once the arrival is decided,
-/// so there is no branch here left to get wrong.
+/// hands on the token `poll` read when it first unlocked the figure.
 fn poll_plate(reader: &mut Reader, poll: &mut PlatePoll) {
     let polling = PLATE_POLLING.load(Ordering::Relaxed);
     let password = NFC_PASSWORD.load(Ordering::Relaxed);
@@ -770,10 +799,9 @@ fn poll_plate(reader: &mut Reader, poll: &mut PlatePoll) {
     }
     match event {
         TagEvent::Arrived(tag) => {
-            // Read the token now: it is only readable while the figure is
-            // on the box and unlocked, and teddyCloud needs it to fetch
-            // the story from the cloud.
-            let token = reader.read_token(&tag.0);
+            // Read when the figure was first unlocked: teddyCloud needs it
+            // to fetch the story from the cloud.
+            let token = poll.token(&tag.0);
             PLATE_TAG.signal(Seen::Figure { uid: tag.0, token });
         }
         TagEvent::Left(_) => PLATE_TAG.signal(Seen::Nothing),
@@ -816,11 +844,13 @@ pub(crate) async fn nfc_reader(
             park_task().await;
         }
 
-        handle_console_request(
-            &mut reader,
-            NFC_REQUEST.swap(REQUEST_NONE, Ordering::Relaxed),
-        )
-        .await;
+        let request = NFC_REQUEST.swap(REQUEST_NONE, Ordering::Relaxed);
+        if request != REQUEST_NONE {
+            // Left on afterwards, so a console unlock still holds for the
+            // command after it while polling is off.
+            reader.field_on().await;
+            handle_console_request(&mut reader, request).await;
+        }
 
         // Printed when polling stops, summarising the run by its slowest
         // reply.
@@ -833,7 +863,19 @@ pub(crate) async fn nfc_reader(
             );
         }
 
+        // Called on every pass, due or not, so `poll` sees polling switch on
+        // and off; the field is on only for a poll that reads.
+        let due = poll.due(
+            PLATE_POLLING.load(Ordering::Relaxed),
+            Instant::now().as_millis(),
+        );
+        if due {
+            reader.field_on().await;
+        }
         poll_plate(&mut reader, &mut poll);
+        if due {
+            reader.field_off();
+        }
 
         // Console requests are still answered within 100 ms; the box is
         // read when `poll` asked for it, which can be sooner.
