@@ -30,7 +30,7 @@ pub mod wav;
 
 pub use battery::{BatteryConfig, BatteryLevel, BatteryModel, BatterySampler};
 pub use led::{brightness, colour_for, led_for, LedBrightness, PlaybackKind, FULL_BRIGHTNESS};
-pub use playback::{ContentIndex, Freshness, Playback, Unavailable};
+pub use playback::{ContentIndex, Playback, Unavailable};
 pub use types::*;
 pub use volume::{db_for, VolumeLimit, VolumeModel, START as START_VOLUME};
 
@@ -74,9 +74,6 @@ pub enum Event {
     PlaybackEnded,
     /// Content for this tag is now available locally.
     ContentReady(TagUid),
-    /// What the server said about a cached story, in answer to
-    /// [`Action::Revalidate`].
-    Revalidated(TagUid, Freshness),
     /// Content for this tag could not be obtained, and why.
     ContentMissing(TagUid, Unavailable),
     /// The box was slapped on one side, at the time given. The accelerometer
@@ -144,13 +141,6 @@ pub enum Action {
         pos: Position,
     },
     RequestContent(TagUid),
-    /// Ask the server whether the story cached for this figure is still
-    /// current.
-    ///
-    /// Answered by [`Event::Revalidated`]. Nothing plays until then: replacing
-    /// a file while it plays would need two open handles on one file and a
-    /// rename, and the SD card library supports neither.
-    Revalidate(TagUid),
     /// Stop a download that is no longer needed.
     AbortFetch,
     PlayPrompt(Prompt),
@@ -413,7 +403,6 @@ impl Core {
             Event::TagPresent(_)
             | Event::TagAbsent
             | Event::ContentReady(_)
-            | Event::Revalidated(..)
             | Event::ContentMissing(..)
             | Event::PlaybackEnded
             | Event::Battery { .. }
@@ -438,7 +427,6 @@ impl Core {
             | Event::TagPresent(_)
             | Event::TagAbsent
             | Event::ContentReady(_)
-            | Event::Revalidated(..)
             | Event::ContentMissing(..)
             | Event::PlaybackEnded
             // Somebody plugged or unplugged something, so this is activity.
@@ -498,9 +486,6 @@ impl Core {
             Event::TagAbsent => extend(actions, self.playback.on_tag_absent()),
             Event::ContentReady(tag) => {
                 extend(actions, self.playback.on_content_ready(tag, index));
-            }
-            Event::Revalidated(tag, freshness) => {
-                extend(actions, self.playback.on_revalidated(tag, freshness, index));
             }
             Event::ContentMissing(tag, why) => {
                 extend(actions, self.playback.on_content_missing(tag, why));
@@ -767,9 +752,6 @@ mod tests {
         fn saved_position(&self, _tag: TagUid) -> Position {
             Position::Exact { page: 1 }
         }
-        fn wants_revalidation(&self, _tag: TagUid) -> bool {
-            false
-        }
     }
 
     /// A card with nothing on it, so a test can reach `State::Fetching`.
@@ -780,9 +762,6 @@ mod tests {
         }
         fn saved_position(&self, _tag: TagUid) -> Position {
             Position::Start
-        }
-        fn wants_revalidation(&self, _tag: TagUid) -> bool {
-            false
         }
     }
 

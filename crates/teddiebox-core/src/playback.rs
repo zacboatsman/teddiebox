@@ -9,31 +9,11 @@ use crate::{Action, Actions, PlaybackKind, Position, Prompt, TagUid};
 pub trait ContentIndex {
     fn is_available(&self, tag: TagUid) -> bool;
     fn saved_position(&self, tag: TagUid) -> Position;
-    /// Whether this figure's story should be checked against the server
-    /// before it plays.
-    ///
-    /// Separate from [`Self::is_available`]: that asks whether there is
-    /// anything to play, this asks whether it needs checking. Only downloaded
-    /// content can need checking; a file placed under `CONTENT/` by hand has
-    /// no sidecar to compare against.
-    fn wants_revalidation(&self, tag: TagUid) -> bool;
-}
-
-/// What the server said about a story already on the card.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Freshness {
-    /// Nothing contradicted the cached copy, including when the server could
-    /// not be reached. Being offline is not a reason to refuse a story.
-    Current,
-    /// The server has a different file under this figure's name.
-    Stale,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Idle,
-    /// Waiting to hear whether the cached story is still current.
-    Checking(TagUid),
     Fetching(TagUid),
     Playing(TagUid),
     Failed,
@@ -62,8 +42,7 @@ impl Playback {
     pub fn kind(&self) -> PlaybackKind {
         match self.state {
             State::Idle => PlaybackKind::Idle,
-            // Both are "waiting on the network" to everything outside.
-            State::Checking(_) | State::Fetching(_) => PlaybackKind::Fetching,
+            State::Fetching(_) => PlaybackKind::Fetching,
             State::Playing(_) => PlaybackKind::Playing,
             State::Failed => PlaybackKind::Failed,
         }
@@ -74,8 +53,8 @@ impl Playback {
         self.position = pos;
     }
 
-    /// `offline` is stock's offline mode: a story on the card plays without
-    /// asking the server about it, and one that is not there is not fetched.
+    /// `offline` is stock's offline mode: a story that is not on the card is
+    /// not fetched.
     pub fn on_tag_present<I: ContentIndex>(
         &mut self,
         tag: TagUid,
@@ -89,19 +68,11 @@ impl Playback {
         // the story missing and the box would download it again.
         if matches!(
             self.state,
-            State::Playing(seen) | State::Fetching(seen) | State::Checking(seen) if seen == tag
+            State::Playing(seen) | State::Fetching(seen) if seen == tag
         ) {
             return actions;
         }
         if index.is_available(tag) {
-            // Check before playing, not during. Replacing a file while it
-            // plays would need two handles on one file and a rename, and
-            // `embedded-sdmmc` supports neither.
-            if index.wants_revalidation(tag) && !offline {
-                self.state = State::Checking(tag);
-                let _ = actions.push(Action::Revalidate(tag));
-                return actions;
-            }
             let from = index.saved_position(tag);
             self.position = from;
             self.state = State::Playing(tag);
@@ -133,41 +104,9 @@ impl Playback {
             State::Fetching(_) => {
                 let _ = actions.push(Action::AbortFetch);
             }
-            // Nothing to abort. A late answer is ignored by the check in
-            // `on_revalidated`.
-            State::Checking(_) | State::Idle | State::Failed => {}
+            State::Idle | State::Failed => {}
         }
         self.state = State::Idle;
-        actions
-    }
-
-    /// What the server said about a cached story, and what to do about it.
-    pub fn on_revalidated<I: ContentIndex>(
-        &mut self,
-        tag: TagUid,
-        freshness: Freshness,
-        index: &I,
-    ) -> Actions {
-        let mut actions = Actions::new();
-        // Ignore an answer that arrives after the figure was lifted or
-        // swapped.
-        if self.state != State::Checking(tag) {
-            return actions;
-        }
-        match freshness {
-            Freshness::Current => {
-                let from = index.saved_position(tag);
-                self.position = from;
-                self.state = State::Playing(tag);
-                let _ = actions.push(Action::Play { tag, from });
-            }
-            // Same path as a figure with no content, so there is only one
-            // download path.
-            Freshness::Stale => {
-                self.state = State::Fetching(tag);
-                let _ = actions.push(Action::RequestContent(tag));
-            }
-        }
         actions
     }
 
@@ -220,7 +159,6 @@ mod tests {
     struct Index {
         available: bool,
         resume: Position,
-        wants_asking: bool,
     }
 
     impl ContentIndex for Index {
@@ -230,16 +168,12 @@ mod tests {
         fn saved_position(&self, _tag: TagUid) -> Position {
             self.resume
         }
-        fn wants_revalidation(&self, _tag: TagUid) -> bool {
-            self.wants_asking
-        }
     }
 
     fn known(page: u32) -> Index {
         Index {
             available: true,
             resume: Position::Exact { page },
-            wants_asking: false,
         }
     }
 
@@ -247,105 +181,13 @@ mod tests {
         Index {
             available: false,
             resume: Position::default(),
-            wants_asking: false,
         }
     }
 
-    /// Cached, complete, and not yet asked about since the box booted.
-    fn unchecked(page: u32) -> Index {
-        Index {
-            available: true,
-            resume: Position::Exact { page },
-            wants_asking: true,
-        }
-    }
-
-    /// A cached story that may be out of date is checked with the server
-    /// before it plays.
+    /// As on stock: teddyCloud's freshness check marks what changed, so a
+    /// story on the card is not asked about.
     #[test]
-    fn a_figure_that_has_not_been_asked_about_is_asked_before_it_plays() {
-        // Given
-        let mut p = Playback::new();
-
-        // When
-        let actions = p.on_tag_present(TAG, &unchecked(1), false);
-
-        // Then
-        assert_eq!(actions.as_slice(), &[Action::Revalidate(TAG)]);
-        assert_eq!(p.kind(), PlaybackKind::Fetching);
-    }
-
-    #[test]
-    fn a_story_the_server_agrees_with_plays_from_where_it_stopped() {
-        // Given
-        let mut p = Playback::new();
-        p.on_tag_present(TAG, &unchecked(412), false);
-
-        // When
-        let actions = p.on_revalidated(TAG, Freshness::Current, &unchecked(412));
-
-        // Then
-        assert_eq!(
-            actions.as_slice(),
-            &[Action::Play {
-                tag: TAG,
-                from: Position::Exact { page: 412 }
-            }]
-        );
-        assert_eq!(p.kind(), PlaybackKind::Playing);
-    }
-
-    /// A stale story is downloaded again, the same way as a figure with no
-    /// story, so the child hears the new version.
-    #[test]
-    fn a_stale_story_is_fetched_again_rather_than_played() {
-        // Given
-        let mut p = Playback::new();
-        p.on_tag_present(TAG, &unchecked(412), false);
-
-        // When
-        let actions = p.on_revalidated(TAG, Freshness::Stale, &unchecked(412));
-
-        // Then
-        assert_eq!(actions.as_slice(), &[Action::RequestContent(TAG)]);
-        assert_eq!(p.kind(), PlaybackKind::Fetching);
-    }
-
-    /// An answer that arrives after the figure was lifted or swapped is
-    /// ignored.
-    #[test]
-    fn an_answer_for_a_figure_no_longer_on_the_plate_is_ignored() {
-        // Given
-        let mut p = Playback::new();
-        p.on_tag_present(TAG, &unchecked(1), false);
-
-        // When
-        let actions = p.on_revalidated(OTHER, Freshness::Stale, &unchecked(1));
-
-        // Then
-        assert!(actions.as_slice().is_empty());
-    }
-
-    /// Lifting a figure while it is being checked stops the wait. Nothing is
-    /// aborted, because nothing was being downloaded.
-    #[test]
-    fn lifting_a_figure_that_is_being_asked_about_aborts_nothing() {
-        // Given
-        let mut p = Playback::new();
-        p.on_tag_present(TAG, &unchecked(1), false);
-
-        // When
-        let actions = p.on_tag_absent();
-
-        // Then
-        assert!(actions.as_slice().is_empty());
-        assert_eq!(p.kind(), PlaybackKind::Idle);
-    }
-
-    /// A figure already checked since boot plays without asking the server
-    /// again: Wi-Fi uses the most battery.
-    #[test]
-    fn a_figure_already_asked_about_plays_straight_away() {
+    fn a_story_on_the_card_plays_straight_away() {
         // Given
         let mut p = Playback::new();
 
@@ -358,25 +200,6 @@ mod tests {
             &[Action::Play {
                 tag: TAG,
                 from: Position::Exact { page: 3 }
-            }]
-        );
-    }
-
-    /// Offline, a cached story is not checked first.
-    #[test]
-    fn offline_a_cached_story_plays_without_asking() {
-        // Given
-        let mut p = Playback::new();
-
-        // When
-        let actions = p.on_tag_present(TAG, &unchecked(2), true);
-
-        // Then
-        assert_eq!(
-            actions.as_slice(),
-            &[Action::Play {
-                tag: TAG,
-                from: Position::Exact { page: 2 }
             }]
         );
     }
@@ -464,7 +287,6 @@ mod tests {
         let never_played = Index {
             available: true,
             resume: Position::Start,
-            wants_asking: false,
         };
 
         // When

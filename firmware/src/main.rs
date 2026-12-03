@@ -75,8 +75,8 @@ use teddiebox_core::tone;
 
 use teddiebox_core::{brightness, LedBrightness, FULL_BRIGHTNESS};
 use teddiebox_core::{
-    colour_for, Action, Core, CoreConfig, Ear, Event, Freshness, LedState, Output as AudioOutput,
-    Position, PowerOffReason, TagUid, TiltAndTap, Unavailable, VolumeLimit,
+    colour_for, Action, Core, CoreConfig, Ear, Event, LedState, Output as AudioOutput, Position,
+    PowerOffReason, TagUid, TiltAndTap, Unavailable, VolumeLimit,
 };
 use teddiebox_download::{
     has_room, needs_room, CardSays, ContentPath, ContentSink, Handshake, Head, Outcome, Pages,
@@ -225,12 +225,6 @@ struct FetchRequest {
     /// request line use: the reverse of the order the reader reports.
     ruid: u64,
     token: Option<[u8; 32]>,
-    /// Whether this is a question rather than a download.
-    ///
-    /// A probe uses the same request, token and radio handling as a fetch,
-    /// and only asks for less. Marking it here, rather than with a second
-    /// request type, means a probe and a fetch can never be queued at once.
-    probe: bool,
 }
 
 /// The fetch about to be raised on [`NET_GET`], written whole in one go.
@@ -238,78 +232,6 @@ struct FetchRequest {
 /// Written by the console `get` command and by the box's `RequestContent`
 /// action, each as a whole [`FetchRequest`] just before raising the request.
 static FETCH_REQUEST: CsMutex<RefCell<Option<FetchRequest>>> = CsMutex::new(RefCell::new(None));
-
-/// The net task's answer to a probe, and the figure it is about, as one value.
-///
-/// One value, not several atomics, so the answer and its figure are always
-/// read together. The figure is included so an answer that arrives after the
-/// figure was lifted or swapped can be ignored.
-static PROBE_ANSWER: CsMutex<RefCell<Option<(u64, teddiebox_download::Answer)>>> =
-    CsMutex::new(RefCell::new(None));
-
-/// Publishes a probe's answer, replacing any not yet read.
-fn post_answer(ruid: u64, answer: teddiebox_download::Answer) {
-    critical_section::with(|cs| *PROBE_ANSWER.borrow_ref_mut(cs) = Some((ruid, answer)));
-}
-
-/// Takes the waiting answer, if there is one.
-fn take_answer() -> Option<(u64, teddiebox_download::Answer)> {
-    critical_section::with(|cs| PROBE_ANSWER.borrow_ref_mut(cs).take())
-}
-
-/// Whether an answer is waiting to be read.
-fn answer_waiting() -> bool {
-    critical_section::with(|cs| PROBE_ANSWER.borrow_ref(cs).is_some())
-}
-
-/// The downloaded file the server has contradicted, as `<dir>/<file>`, if any.
-///
-/// Set by a probe that finds the cached copy out of date, and taken by the
-/// download that replaces it. One value, so the path is always read and
-/// cleared whole. The old story stays playable until that download starts
-/// writing, so a failed download does not lose it.
-static STALE: CsMutex<RefCell<Option<teddiebox_download::ContentPath>>> =
-    CsMutex::new(RefCell::new(None));
-
-/// Whether this cache entry is the one a probe has just contradicted.
-///
-/// Clears the mark, so a second download of the same file does not start from
-/// zero again. A mark for another file is left for that file's download.
-fn take_stale(dir: u32, file: u32) -> bool {
-    let path = teddiebox_download::ContentPath {
-        directory: dir,
-        file,
-    };
-    critical_section::with(|cs| {
-        let mut stale = STALE.borrow_ref_mut(cs);
-        if *stale != Some(path) {
-            return false;
-        }
-        *stale = None;
-        true
-    })
-}
-
-/// The question the box is waiting on the server for, if any.
-///
-/// Used only by the media task: `perform` starts the question and the loop
-/// settles it. A static rather than a local, because `perform` is reached
-/// through `apply` from many places.
-static REVALIDATION: CsMutex<RefCell<teddiebox_download::Revalidation>> =
-    CsMutex::new(RefCell::new(teddiebox_download::Revalidation::new()));
-
-/// Which figures have been asked about since the box booted.
-///
-/// Kept in RAM and cleared on every reset, which sets how often figures are
-/// checked: the box turns itself off after five idle minutes, so one boot is
-/// about one session.
-static ASKED: CsMutex<RefCell<teddiebox_download::Asked>> =
-    CsMutex::new(RefCell::new(teddiebox_download::Asked::new()));
-
-/// Whether this figure has already been asked about this session.
-pub(crate) fn already_asked(tag: TagUid) -> bool {
-    critical_section::with(|cs| ASKED.borrow_ref(cs).contains(tag.ruid()))
-}
 
 /// Bytes waiting to move from the network to the card.
 ///
@@ -349,18 +271,6 @@ fn transfer<R>(f: impl FnOnce(&mut Transfer) -> R) -> R {
     critical_section::with(|cs| f(&mut TRANSFER.borrow_ref_mut(cs)))
 }
 
-/// Records that a probe ended without learning anything.
-///
-/// **A probe must always answer.** The reducer waits for the answer before
-/// playing a placed figure, so a probe that ends silently would leave the box
-/// quiet even though the story is on the card. Every net-task path that ends
-/// a probe without an answer calls this. Calling it twice is harmless:
-/// [`teddiebox_download::Revalidation`] ignores a `Nothing` for a question
-/// already settled.
-fn probe_ended(ruid: u64) {
-    post_answer(ruid, teddiebox_download::Answer::Nothing);
-}
-
 /// Turns a failed fetch into the reason the box tells, as finely as stock
 /// firmware tells it.
 ///
@@ -394,42 +304,6 @@ fn why_unavailable(error: &tls::Error) -> Unavailable {
             | CloudError::LengthRequired
             | CloudError::UnsupportedTransferEncoding,
         ) => Unavailable::ServerError,
-    }
-}
-
-/// What a probe's answer means for the story on the card.
-///
-/// Only "the server gave a different length" counts as `Stale`. Everything
-/// else answers `Current`, because none of it is evidence against a file that
-/// is on the card and plays: checking must never make the box worse than it
-/// would be offline.
-fn freshness_of(
-    answer: teddiebox_download::Answer,
-    tag: TagUid,
-    card: Option<&storage::Mounted>,
-) -> Freshness {
-    let teddiebox_download::Answer::Length(total) = answer else {
-        return Freshness::Current;
-    };
-    let Some(card) = card else {
-        // Without a card there is nothing to compare against.
-        return Freshness::Current;
-    };
-    let Some(sidecar) = CardIndex::new(card).sidecar(tag) else {
-        return Freshness::Current;
-    };
-    if teddiebox_download::is_stale(&sidecar, teddiebox_cloud::Probed::Length(total)) {
-        esp_println::println!(
-            "teddiebox: plate {:016X} is {} bytes here and {total} there — fetching it again",
-            tag.ruid(),
-            sidecar.length
-        );
-        // Read by the download the reducer is about to request.
-        let path = teddiebox_download::content_path(tag.0);
-        critical_section::with(|cs| *STALE.borrow_ref_mut(cs) = Some(path));
-        Freshness::Stale
-    } else {
-        Freshness::Current
     }
 }
 
@@ -516,18 +390,12 @@ fn plan_download(card: Option<&storage::Mounted>, path: ContentPath) -> Plan {
     let length_on_card = card.audio_length(dir, file);
     plan.on_card = length_on_card.unwrap_or(0);
 
-    // **Ignore the sidecar of a file the server found out of date.** It
-    // would say the file is complete, and the stale copy would be played
-    // again. Without a sidecar the file is fetched again from zero.
-    let contradicted = take_stale(dir, file);
+    // A sidecar marked stale makes `decide` fetch the story from zero.
     let mut buffer = [0u8; teddiebox_download::MAX_SIDECAR];
-    let sidecar = (!contradicted)
-        .then(|| {
-            card.read_sidecar(dir, file, &mut buffer)
-                .and_then(|filled| core::str::from_utf8(&buffer[..filled]).ok())
-                .and_then(|text| teddiebox_download::Sidecar::parse(text).ok())
-        })
-        .flatten();
+    let sidecar = card
+        .read_sidecar(dir, file, &mut buffer)
+        .and_then(|filled| core::str::from_utf8(&buffer[..filled]).ok())
+        .and_then(|text| teddiebox_download::Sidecar::parse(text).ok());
 
     plan.expected = sidecar.as_ref().map(|held| held.length);
     let cached = teddiebox_download::Cached {
@@ -1325,29 +1193,7 @@ fn perform(action: Action, index: &CardIndex<'_>, token: Option<[u8; 32]>) {
             esp_println::println!("teddiebox: plate fetching {ruid:016X}");
             // Written as one value; see `FetchRequest`.
             critical_section::with(|cs| {
-                *FETCH_REQUEST.borrow_ref_mut(cs) = Some(FetchRequest {
-                    ruid,
-                    token,
-                    probe: false,
-                });
-            });
-            NET_REQUEST.store(NET_GET, Ordering::Relaxed);
-        }
-
-        Action::Revalidate(tag) => {
-            let ruid = tag.ruid();
-            esp_println::println!("teddiebox: plate asking the server about {ruid:016X}");
-            critical_section::with(|cs| {
-                REVALIDATION
-                    .borrow_ref_mut(cs)
-                    .asked(ruid, Instant::now().as_millis())
-            });
-            critical_section::with(|cs| {
-                *FETCH_REQUEST.borrow_ref_mut(cs) = Some(FetchRequest {
-                    ruid,
-                    token,
-                    probe: true,
-                });
+                *FETCH_REQUEST.borrow_ref_mut(cs) = Some(FetchRequest { ruid, token });
             });
             NET_REQUEST.store(NET_GET, Ordering::Relaxed);
         }
@@ -1458,13 +1304,7 @@ fn perform(action: Action, index: &CardIndex<'_>, token: Option<[u8; 32]>) {
 /// plays, because one loop pass lasts a whole story and a lift must be seen
 /// before it ends.
 fn take_plate_event(placed: &mut Placed) -> Option<Event> {
-    let event = placed.observe(nfc::PLATE_TAG.try_take()?);
-    // A lift cancels any open question about the figure, as soon as it is
-    // seen. Later in the pass, the figure might already be back on the box.
-    if event == Event::TagAbsent {
-        critical_section::with(|cs| REVALIDATION.borrow_ref_mut(cs).withdrawn());
-    }
-    Some(event)
+    Some(placed.observe(nfc::PLATE_TAG.try_take()?))
 }
 
 /// Hands the reducer every ear edge that has settled since it was last asked.
@@ -1496,12 +1336,11 @@ fn apply(reducer: &mut Core, card: &storage::Mounted, event: Event, token: Optio
     }
 }
 
-/// Everything that happened to the box this pass: a lift or place, a
-/// finished download or probe, and a settled revalidation question — each
-/// matched to the figure it was about, so a stale result cannot land on a
-/// different one.
-fn gather_events(card: Option<&storage::Mounted>, placed: &mut Placed) -> [Option<Event>; 3] {
-    let mut events: [Option<Event>; 3] = [None, None, None];
+/// Everything that happened to the box this pass: a lift or place, and a
+/// finished download, matched to the figure it was for, so a stale result
+/// cannot land on a different one.
+fn gather_events(card: Option<&storage::Mounted>, placed: &mut Placed) -> [Option<Event>; 2] {
+    let mut events: [Option<Event>; 2] = [None, None];
 
     // Checked first, because the card is about to become unwritable.
     if FLUSH_PLACE.swap(false, Ordering::Relaxed) {
@@ -1512,7 +1351,6 @@ fn gather_events(card: Option<&storage::Mounted>, placed: &mut Placed) -> [Optio
 
     events[0] = take_plate_event(placed);
     events[1] = gather_fetch_outcome(placed);
-    events[2] = gather_revalidation(card, placed);
 
     events
 }
@@ -1537,61 +1375,6 @@ fn gather_fetch_outcome(placed: &Placed) -> Option<Event> {
             None
         }
         // Nobody is waiting; nothing to do.
-        Settlement::NothingWaiting => None,
-    }
-}
-
-/// The server's answer to a revalidation question, settled either by that
-/// answer arriving or by the patience timeout, matched to the figure it was
-/// about.
-///
-/// Read every pass, like the fetch outcome. Each call is its own short
-/// critical section, with no printing inside: a console line at 115200 baud
-/// would keep interrupts off for milliseconds.
-fn gather_revalidation(card: Option<&storage::Mounted>, placed: &Placed) -> Option<Event> {
-    let mut settled = None;
-    if let Some((ruid, answer)) = take_answer() {
-        settled =
-            critical_section::with(|cs| REVALIDATION.borrow_ref_mut(cs).answered(ruid, answer));
-        if settled.is_none() {
-            // The question is already over: it timed out, or an earlier
-            // answer settled it. Acting on it could mark a story stale
-            // that is already playing, so it is only printed.
-            esp_println::println!("teddiebox: plate ignoring a late answer about {ruid:016X}");
-        }
-    }
-    if settled.is_none() {
-        settled = critical_section::with(|cs| {
-            REVALIDATION
-                .borrow_ref_mut(cs)
-                .polled(Instant::now().as_millis())
-        });
-        if let Some(teddiebox_download::Settled { ruid, .. }) = settled {
-            esp_println::println!(
-                "teddiebox: plate {ruid:016X} — no answer in {} s, playing what is here",
-                teddiebox_download::PATIENCE_MS / 1_000
-            );
-        }
-    }
-    let teddiebox_download::Settled {
-        ruid: probed_ruid,
-        answer,
-    } = settled?;
-    match placed.answering(probed_ruid).resolve(|tag| {
-        // Remembered whatever the answer: a server that was just
-        // unreachable will likely stay so for the session, and asking
-        // again wastes the radio.
-        critical_section::with(|cs| ASKED.borrow_ref_mut(cs).remember(probed_ruid));
-        Event::Revalidated(tag, freshness_of(answer, tag, card))
-    }) {
-        Settlement::ForTheFigure(event) => Some(event),
-        Settlement::ForAnotherFigure => {
-            esp_println::println!(
-                "teddiebox: plate ignoring an answer about {probed_ruid:016X} — \
-                 not the figure on the plate"
-            );
-            None
-        }
         Settlement::NothingWaiting => None,
     }
 }
@@ -1919,7 +1702,7 @@ async fn handle_idle(
 /// Applies whatever this pass's [`gather_events`] found to the reducer, if
 /// any did.
 fn apply_plate_events(
-    events: [Option<Event>; 3],
+    events: [Option<Event>; 2],
     reducer: &mut Core,
     card: Option<&storage::Mounted>,
     placed: &Placed,
@@ -2213,39 +1996,21 @@ async fn media(
 /// this function, not a state it returns.
 ///
 /// Returns why the connection failed, or `None` if it worked.
-/// Serves a `NET_GET` while connected: fetches or probes the queued figure,
-/// or answers a still-open probe if there's no TLS context to do it with.
+/// Serves a `NET_GET` while connected: fetches the queued figure.
 async fn serve_get_while_connected(
     tls: Option<&tls::Client>,
     stack: &embassy_net::Stack<'_>,
     config: &Config,
 ) {
     match tls {
-        None => {
-            esp_println::println!("teddiebox: tls context unavailable");
-            // Answer a waiting probe, or the figure on the box would
-            // stay silent.
-            if let Some(FetchRequest {
-                ruid, probe: true, ..
-            }) = critical_section::with(|cs| *FETCH_REQUEST.borrow_ref(cs))
-            {
-                probe_ended(ruid);
-            }
-        }
+        None => esp_println::println!("teddiebox: tls context unavailable"),
         Some(tls) => match critical_section::with(|cs| *FETCH_REQUEST.borrow_ref(cs)) {
             None => {
                 esp_println::println!("teddiebox: get has no request queued — nothing to fetch")
             }
-            Some(FetchRequest {
-                ruid,
-                token,
-                probe: true,
-            }) => ask_length(tls, stack, &config.server, ruid, token.as_ref()).await,
-            Some(FetchRequest {
-                ruid,
-                token,
-                probe: false,
-            }) => fetch_story(tls, stack, &config.server, ruid, token.as_ref()).await,
+            Some(FetchRequest { ruid, token }) => {
+                fetch_story(tls, stack, &config.server, ruid, token.as_ref()).await
+            }
         },
     }
 }
@@ -2574,43 +2339,6 @@ async fn connect(
     Connection::Ended(None)
 }
 
-/// Asks the server how long a figure's story is, and posts the answer.
-///
-/// Posts one whatever happens, because the reducer waits for it before
-/// playing (see [`probe_ended`]).
-async fn ask_length(
-    tls: &tls::Client,
-    stack: &embassy_net::Stack<'_>,
-    server: &str,
-    requested: u64,
-    token: Option<&[u8; 32]>,
-) {
-    let wanted = tls::Wanted {
-        server,
-        ruid: requested.to_be_bytes(),
-        token,
-        from: None,
-        etag: None,
-    };
-    let answer = tls::length(tls, stack, &wanted).await;
-    match answer {
-        Ok(teddiebox_cloud::Probed::Length(total)) => {
-            esp_println::println!("teddiebox: ask {requested:016X} is {total} bytes");
-            post_answer(requested, teddiebox_download::Answer::Length(total));
-        }
-        // Every other case plays what is on the card; only the console tells
-        // them apart.
-        Ok(other) => {
-            esp_println::println!("teddiebox: ask {requested:016X} learned nothing — {other:?}");
-            post_answer(requested, teddiebox_download::Answer::Nothing);
-        }
-        Err(e) => {
-            esp_println::println!("teddiebox: ask {requested:016X} failed — {e:?}");
-            post_answer(requested, teddiebox_download::Answer::Nothing);
-        }
-    }
-}
-
 /// Downloads a figure's story into [`DOWNLOAD_PIPE`], from wherever the
 /// card's copy ends.
 ///
@@ -2834,7 +2562,7 @@ async fn scan_and_report(radio: &mut net::Radio<'_>) {
     }
 }
 
-/// Comes up to fetch or probe a figure with the radio off.
+/// Comes up to fetch a figure's story with the radio off.
 ///
 /// The radio is switched on for it and off again afterwards: the box is
 /// read less reliably while the radio runs, and there is no other reason to
@@ -2844,7 +2572,7 @@ async fn serve_get(
     tls: Option<&tls::Client>,
     schedule: &mut teddiebox_wifikey::schedule::Schedule,
 ) {
-    let Some(FetchRequest { ruid, probe, .. }) =
+    let Some(FetchRequest { ruid, .. }) =
         critical_section::with(|cs| *FETCH_REQUEST.borrow_ref(cs))
     else {
         esp_println::println!("teddiebox: get has no request queued — nothing to fetch");
@@ -2852,14 +2580,7 @@ async fn serve_get(
     };
     // Recorded before anything can end the fetch.
     transfer(|t| t.start(ruid));
-    esp_println::println!(
-        "teddiebox: net coming up {}",
-        if probe {
-            "to ask about a figure"
-        } else {
-            "for a story"
-        }
-    );
+    esp_println::println!("teddiebox: net coming up for a story");
     // Put back for `bring_up`'s loop to serve; the read at the top of the
     // caller's loop took it out.
     NET_REQUEST.store(NET_GET, Ordering::Relaxed);
@@ -2871,19 +2592,11 @@ async fn serve_get(
     if gave_up.is_some() {
         NET_REQUEST.store(REQUEST_NONE, Ordering::Relaxed);
     }
-    // Answer a probe that is still unanswered: the reducer keeps the
-    // figure silent until it hears back, and a network failure is no
-    // reason not to play the card's copy.
-    if probe {
-        if !answer_waiting() {
-            esp_println::println!("teddiebox: net would not come up to ask — playing what is here");
-            probe_ended(ruid);
-        }
     // If `bring_up` could not connect (no credentials, join failed, no
     // address), nobody else reports it, so report it here, with the right
     // reason: a wrong passphrase should not be announced as a network
     // fault.
-    } else if transfer(|t| {
+    if transfer(|t| {
         t.could_not_connect(Outcome::Failed(
             gave_up.unwrap_or(Unavailable::ServerUnreachable),
         ))

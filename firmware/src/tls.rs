@@ -22,7 +22,7 @@ use esp_hal::peripherals::{AES, RSA, SHA};
 use mbedtls_rs::sys::hook::backend::esp::{EspAccel, EspAccelQueue, EspHooksGuard};
 use mbedtls_rs::{Certificate, Session, SessionError, Tls};
 use static_cell::StaticCell;
-use teddiebox_cloud::stream::{self, Begun, Body, Probed};
+use teddiebox_cloud::stream::{self, Begun, Body};
 use teddiebox_cloud::{CloudError, ContentRequest, ETag};
 use teddiebox_core::checksum::Crc32;
 use teddiebox_download::Continue;
@@ -495,51 +495,6 @@ pub async fn prime(client: &Client, stack: &Stack<'_>, server: &str) -> Result<(
     handshake(client, &mut session).await?;
     let _ = session.close().await;
     Ok(())
-}
-
-/// Asks how long a figure's story is on the server now, and downloads none of
-/// it.
-///
-/// Uses the same request builder as a download, so both ask for the same
-/// file.
-pub async fn length(
-    client: &Client,
-    stack: &Stack<'_>,
-    wanted: &Wanted<'_>,
-) -> Result<Probed, Error> {
-    let Wanted {
-        server,
-        ruid,
-        token,
-        ..
-    } = *wanted;
-    let mut name = [0u8; MAX_NAME];
-    let (_host, address, port) = resolve(stack, server, &mut name).await?;
-
-    let mut rx = [0u8; TCP_BUFFER];
-    let mut tx = [0u8; TCP_BUFFER];
-    let mut socket = connect(stack, address, port, &mut rx, &mut tx).await?;
-    socket.set_timeout(Some(IDLE_TIMEOUT));
-
-    let mut session = client.session(socket, true).map_err(Error::Handshake)?;
-    handshake(client, &mut session).await?;
-
-    let mut uid = ruid;
-    uid.reverse();
-    let request = ContentRequest {
-        uid,
-        etag: None,
-        server,
-        from: None,
-        auth: token,
-    };
-
-    let mut buf = [0u8; 1024];
-    let mut wire = Reporting::new(&mut session);
-    let probed = stream::probe_length(&mut wire, &request, &mut buf).await;
-    let answer = probed.map_err(|e| wire.explain(e))?;
-    let _ = session.close().await;
-    Ok(answer)
 }
 
 /// What to download, and the token that authorises it.
