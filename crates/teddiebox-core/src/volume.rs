@@ -1,37 +1,29 @@
-//! Volume steps with a parental limit.
+//! Volume steps with a parental limit, on stock's scale.
+//!
+//! The steps, their levels and the start step are stock firmware v5.237.0's:
+//! one sixteen-entry table per output, and both outputs start on step 8.
 
 use crate::{Output, Volume, MAX_VOLUME};
 
-/// How much quieter each headphone step is than the same speaker step, in
-/// whole dB.
-///
-/// **An untested guess**, based roughly on the difference between a small
-/// speaker across a room and a headphone in an ear. To tune it, change this
-/// number and the test that checks it together.
-pub const HEADPHONE_OFFSET_DB: i8 = 12;
+/// The step a box starts on, on both outputs.
+pub const START: Volume = Volume(8);
 
-/// The level, in whole dB, that one volume step asks of the codec.
+/// The level, in whole dB, that one volume step asks of the codec's DAC.
 ///
-/// The speaker steps are based on listening, not on a formula: -12 dB was
-/// much too loud, so the loudest step is below it, and -35 dB was a
-/// comfortable level, so the starting step is close to it. Steps are 7 dB
-/// apart, because equal dB steps sound like equal loudness steps.
-///
-/// The headphone steps are the same, [`HEADPHONE_OFFSET_DB`] quieter.
-///
-/// Step 0 is silence on both outputs. `Tlv320Dac3100::set_volume_db` takes
-/// whole dB and the codec's lowest level is -63.5 dB, so -63 is the quietest
-/// level without muting. The offset is not applied to it, since there is
-/// nothing lower.
+/// The codec's analog stages add their own gain on top (see
+/// `tlv320dac3100::INIT_ANALOG`), as on a stock box.
 ///
 /// A step above [`MAX_VOLUME`] gets the loudest step. [`Volume`] has a public
 /// field, so the type cannot prevent such a value, and the loudest step is
 /// the only safe answer.
 pub const fn db_for(output: Output, volume: Volume) -> i8 {
-    const SPEAKER: [i8; MAX_VOLUME as usize + 1] = [-63, -43, -36, -29, -22, -15];
-    // Written out rather than computed, so the levels are easy to read and
-    // step 0 can be the codec's minimum on both.
-    const HEADPHONES: [i8; MAX_VOLUME as usize + 1] = [-63, -55, -48, -41, -34, -27];
+    const STEPS: usize = MAX_VOLUME as usize + 1;
+    const SPEAKER: [i8; STEPS] = [
+        -40, -37, -34, -31, -28, -25, -22, -18, -15, -12, -9, -6, -3, 0, 3, 5,
+    ];
+    const HEADPHONES: [i8; STEPS] = [
+        -40, -36, -32, -28, -26, -24, -22, -20, -18, -16, -14, -12, -10, -8, -6, -4,
+    ];
     // `Ord::min` is not const, and the firmware calls this in a `const` to get
     // the codec's start-up level.
     let step = if volume.0 > MAX_VOLUME {
@@ -45,6 +37,31 @@ pub const fn db_for(output: Output, volume: Volume) -> i8 {
     }
 }
 
+/// A parental volume limit, in the levels the cloud and stock's settings use:
+/// 0 to 3, allowing steps up to 6, 9, 12 or 15.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VolumeLimit(u8);
+
+impl VolumeLimit {
+    /// Every step allowed.
+    pub const NONE: Self = Self(3);
+
+    /// `None` for a level that does not exist.
+    pub const fn from_level(level: u8) -> Option<Self> {
+        if level <= Self::NONE.0 {
+            Some(Self(level))
+        } else {
+            None
+        }
+    }
+
+    /// The loudest step it allows.
+    pub const fn loudest(self) -> Volume {
+        const LOUDEST: [u8; 4] = [6, 9, 12, MAX_VOLUME];
+        Volume(LOUDEST[self.0 as usize])
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct VolumeModel {
     current: u8,
@@ -52,12 +69,11 @@ pub struct VolumeModel {
 }
 
 impl VolumeModel {
-    /// `limit` is clamped to `0..=MAX_VOLUME`. Starts at half the limit, so a
-    /// freshly booted box is audible without being too loud.
-    pub fn new(limit: u8) -> Self {
-        let limit = limit.min(MAX_VOLUME);
+    /// Starts at [`START`], or at the limit if that is lower.
+    pub fn new(limit: VolumeLimit) -> Self {
+        let limit = limit.loudest().0;
         Self {
-            current: limit / 2,
+            current: START.0.min(limit),
             limit,
         }
     }
@@ -66,8 +82,17 @@ impl VolumeModel {
         Volume(self.current)
     }
 
-    pub fn limit(&self) -> u8 {
-        self.limit
+    /// Changes the limit, and turns the volume down to it if it is above.
+    ///
+    /// Returns the new volume if it changed. A higher limit never raises the
+    /// volume.
+    pub fn set_limit(&mut self, limit: VolumeLimit) -> Option<Volume> {
+        self.limit = limit.loudest().0;
+        if self.current <= self.limit {
+            return None;
+        }
+        self.current = self.limit;
+        Some(Volume(self.current))
     }
 
     /// Returns the new volume, or `None` if already at the ceiling.
@@ -79,7 +104,7 @@ impl VolumeModel {
         Some(Volume(self.current))
     }
 
-    /// Returns the new volume, or `None` if already silent.
+    /// Returns the new volume, or `None` if already at the quietest step.
     pub fn down(&mut self) -> Option<Volume> {
         if self.current == 0 {
             return None;
@@ -93,60 +118,36 @@ impl VolumeModel {
 mod tests {
     use super::*;
 
-    /// A Tonie played at -12 dB was much too loud, so the loudest step is
-    /// below it.
+    /// Stock's speaker table.
     #[test]
-    fn the_loudest_step_is_quieter_than_the_level_that_was_too_loud() {
+    fn the_speaker_steps_are_stocks() {
         // Given
-        let loudest = Volume(MAX_VOLUME);
+        let steps: [Volume; 16] = core::array::from_fn(|i| Volume(i as u8));
 
         // When
-        let level = db_for(Output::Speaker, loudest);
+        let levels = steps.map(|step| db_for(Output::Speaker, step));
 
         // Then
-        assert_eq!(level, -15);
+        assert_eq!(
+            levels,
+            [-40, -37, -34, -31, -28, -25, -22, -18, -15, -12, -9, -6, -3, 0, 3, 5]
+        );
     }
 
-    /// `VolumeModel::new` starts at half the limit, so this is the start-up
-    /// level. It is within 1 dB of -35 dB, a level found comfortable in
-    /// listening tests.
+    /// Stock's headphone table.
     #[test]
-    fn the_step_a_box_boots_at_is_the_level_the_bench_listened_to() {
+    fn the_headphone_steps_are_stocks() {
         // Given
-        let start_up = Volume(MAX_VOLUME / 2);
+        let steps: [Volume; 16] = core::array::from_fn(|i| Volume(i as u8));
 
         // When
-        let level = db_for(Output::Speaker, start_up);
+        let levels = steps.map(|step| db_for(Output::Headphones, step));
 
         // Then
-        assert_eq!(level, -36);
-    }
-
-    /// Step 0 is silence. The codec's minimum is -63.5 dB and `set_volume_db`
-    /// takes whole dB, so -63 is the quietest level.
-    #[test]
-    fn the_lowest_step_is_the_codecs_floor_rather_than_another_rung() {
-        // Given
-        let silence = Volume(0);
-
-        // When
-        let level = db_for(Output::Speaker, silence);
-
-        // Then
-        assert_eq!(level, -63);
-    }
-
-    /// Equal dB steps sound like equal loudness steps.
-    #[test]
-    fn the_audible_steps_are_evenly_spaced() {
-        // Given
-        let audible = [1, 2, 3, 4, 5].map(Volume);
-
-        // When
-        let levels = audible.map(|step| db_for(Output::Speaker, step));
-
-        // Then
-        assert_eq!(levels, [-43, -36, -29, -22, -15]);
+        assert_eq!(
+            levels,
+            [-40, -36, -32, -28, -26, -24, -22, -20, -18, -16, -14, -12, -10, -8, -6, -4]
+        );
     }
 
     /// `Volume` has a public field, so a caller can pass a step that does not
@@ -157,140 +158,89 @@ mod tests {
         let too_loud = [Volume(MAX_VOLUME + 1), Volume(255)];
 
         // When
-        let levels = too_loud.map(|step| db_for(Output::Speaker, step));
+        let levels = too_loud.map(|step| {
+            (
+                db_for(Output::Speaker, step),
+                db_for(Output::Headphones, step),
+            )
+        });
 
         // Then
-        assert_eq!(levels, [-15, -15]);
-    }
-
-    /// Each headphone step is quieter than the speaker's. Written out as
-    /// literals, so the test can disagree with the code.
-    #[test]
-    fn the_headphone_ladder_is_the_speakers_own_steps_made_quieter() {
-        // Given
-        let audible = [1, 2, 3, 4, 5].map(Volume);
-
-        // When
-        let levels = audible.map(|step| db_for(Output::Headphones, step));
-
-        // Then
-        assert_eq!(levels, [-55, -48, -41, -34, -27]);
-    }
-
-    /// The offset is not applied to silence: the codec cannot go below
-    /// -63.5 dB, so -75 dB is not possible.
-    #[test]
-    fn headphone_silence_is_the_codecs_floor_too() {
-        // Given
-        let silence = Volume(0);
-
-        // When
-        let level = db_for(Output::Headphones, silence);
-
-        // Then
-        assert_eq!(level, -63);
-    }
-
-    /// The two outputs' steps are a fixed distance apart. Step 0 is skipped
-    /// because the offset is not applied to silence.
-    #[test]
-    fn the_two_ladders_stay_the_same_distance_apart() {
-        // Given
-        let audible: [Volume; MAX_VOLUME as usize] = core::array::from_fn(|i| Volume(i as u8 + 1));
-
-        // When
-        let distances =
-            audible.map(|step| db_for(Output::Speaker, step) - db_for(Output::Headphones, step));
-
-        // Then
-        assert_eq!(distances, [HEADPHONE_OFFSET_DB; MAX_VOLUME as usize]);
-    }
-
-    /// The same for headphones, where a too-loud level matters most.
-    #[test]
-    fn a_step_above_the_maximum_is_answered_with_the_headphone_ceiling() {
-        // Given
-        let too_loud = [Volume(MAX_VOLUME + 1), Volume(255)];
-
-        // When
-        let levels = too_loud.map(|step| db_for(Output::Headphones, step));
-
-        // Then
-        assert_eq!(levels, [-27, -27]);
-    }
-
-    #[test]
-    fn starts_at_half_the_limit() {
-        // Given
-        let limit = 4;
-
-        // When
-        let model = VolumeModel::new(limit);
-
-        // Then
-        assert_eq!(model.current(), Volume(2));
+        assert_eq!(levels, [(5, -4), (5, -4)]);
     }
 
     /// The firmware powers the codec up at this step's level, computed at
     /// compile time, so it must match the reducer's start-up step.
     #[test]
-    fn a_box_with_no_parental_limit_starts_on_the_middle_step() {
+    fn a_box_with_no_parental_limit_starts_on_step_eight() {
         // Given
-        let no_limit = MAX_VOLUME;
+        let no_limit = VolumeLimit::NONE;
 
         // When
         let model = VolumeModel::new(no_limit);
 
         // Then
-        assert_eq!(model.current(), Volume(2));
+        assert_eq!(model.current(), Volume(8));
+    }
+
+    #[test]
+    fn a_box_limited_below_the_start_step_starts_at_its_limit() {
+        // Given
+        let limit = VolumeLimit::from_level(0).unwrap();
+
+        // When
+        let model = VolumeModel::new(limit);
+
+        // Then
+        assert_eq!(model.current(), Volume(6));
     }
 
     #[test]
     fn stepping_up_increases_by_one() {
         // Given
-        let mut v = VolumeModel::new(4);
+        let mut v = VolumeModel::new(VolumeLimit::NONE);
 
         // When
         let stepped = v.up();
 
         // Then
-        assert_eq!(stepped, Some(Volume(3)));
-        assert_eq!(v.current(), Volume(3));
+        assert_eq!(stepped, Some(Volume(9)));
+        assert_eq!(v.current(), Volume(9));
     }
 
     #[test]
     fn stepping_up_stops_at_the_parental_limit() {
         // Given
-        let mut v = VolumeModel::new(2);
+        let mut v = VolumeModel::new(VolumeLimit::from_level(1).unwrap());
         v.up();
-        assert_eq!(v.current(), Volume(2));
+        assert_eq!(v.current(), Volume(9));
 
         // When
         let stepped = v.up();
 
         // Then
         assert_eq!(stepped, None, "at the ceiling, nothing changes");
-        assert_eq!(v.current(), Volume(2));
+        assert_eq!(v.current(), Volume(9));
     }
 
     #[test]
     fn stepping_down_decreases_by_one() {
         // Given
-        let mut v = VolumeModel::new(4);
+        let mut v = VolumeModel::new(VolumeLimit::NONE);
 
         // When
         let stepped = v.down();
 
         // Then
-        assert_eq!(stepped, Some(Volume(1)));
-        assert_eq!(v.current(), Volume(1));
+        assert_eq!(stepped, Some(Volume(7)));
+        assert_eq!(v.current(), Volume(7));
     }
 
     #[test]
-    fn stepping_down_stops_at_silence() {
+    fn stepping_down_stops_at_the_quietest_step() {
         // Given
-        let mut v = VolumeModel::new(2);
-        v.down();
+        let mut v = VolumeModel::new(VolumeLimit::from_level(0).unwrap());
+        while v.down().is_some() {}
         assert_eq!(v.current(), Volume(0));
 
         // When
@@ -300,15 +250,63 @@ mod tests {
         assert_eq!(stepped, None);
     }
 
+    /// Stock's levels.
     #[test]
-    fn a_limit_above_the_maximum_is_clamped() {
+    fn the_four_limit_levels_allow_steps_up_to_6_9_12_and_15() {
         // Given
-        let too_high = 250;
+        let levels = [0, 1, 2, 3];
 
         // When
-        let model = VolumeModel::new(too_high);
+        let loudest = levels.map(|level| VolumeLimit::from_level(level).map(VolumeLimit::loudest));
 
         // Then
-        assert_eq!(model.limit(), MAX_VOLUME);
+        assert_eq!(
+            loudest,
+            [
+                Some(Volume(6)),
+                Some(Volume(9)),
+                Some(Volume(12)),
+                Some(Volume(15))
+            ]
+        );
+    }
+
+    #[test]
+    fn there_is_no_fifth_limit_level() {
+        // Given
+        let level = 4;
+
+        // When
+        let limit = VolumeLimit::from_level(level);
+
+        // Then
+        assert_eq!(limit, None);
+    }
+
+    #[test]
+    fn a_lower_limit_turns_the_volume_down_to_it_at_once() {
+        // Given
+        let mut v = VolumeModel::new(VolumeLimit::NONE);
+        assert_eq!(v.current(), Volume(8));
+
+        // When
+        let changed = v.set_limit(VolumeLimit::from_level(0).unwrap());
+
+        // Then
+        assert_eq!(changed, Some(Volume(6)));
+        assert_eq!(v.current(), Volume(6));
+    }
+
+    #[test]
+    fn a_higher_limit_leaves_the_volume_where_it_is() {
+        // Given
+        let mut v = VolumeModel::new(VolumeLimit::from_level(0).unwrap());
+
+        // When
+        let changed = v.set_limit(VolumeLimit::NONE);
+
+        // Then
+        assert_eq!(changed, None);
+        assert_eq!(v.current(), Volume(6));
     }
 }

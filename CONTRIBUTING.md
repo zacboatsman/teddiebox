@@ -84,6 +84,10 @@ the code that passes it. Refactor after every green.
   builds its expectation from the table or encoder under test cannot disagree
   with it. The same goes for round trips: assert the bytes, not that a parser
   undoes its own writer.
+- A value ported from stock firmware says so where it is defined, and its test
+  states the value literally. The pull request names the stock function and
+  address it comes from. Stock runs on this board, so its values are the
+  proven ones.
 - A test that needs heavy mocking or deep setup points at a design problem.
   Fix the design.
 - `just mutants -p <crate>` finds behaviour no test pins down. It takes hours

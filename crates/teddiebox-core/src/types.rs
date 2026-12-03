@@ -53,12 +53,13 @@ pub enum Ear {
     Smaller = 1,
 }
 
-/// Volume step. Zero is silent.
+/// Volume step, from 0, the quietest, to [`MAX_VOLUME`]. Stock's scale: none
+/// of the steps is silent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Volume(pub u8);
 
-/// Stock-equivalent number of steps above silence.
-pub const MAX_VOLUME: u8 = 5;
+/// The loudest step: stock has sixteen.
+pub const MAX_VOLUME: u8 = 15;
 
 /// Where the sound is going.
 ///

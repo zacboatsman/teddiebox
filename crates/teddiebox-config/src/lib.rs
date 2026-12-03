@@ -73,6 +73,11 @@ pub struct Config {
     /// people who know it. A forgotten one is reset over the serial console
     /// in setup mode (`setup pw off`), or removed from the card in a reader.
     pub setup_password: Option<String<MAX_PASSWORD>>,
+    /// The parental limit on the speaker's volume, in the cloud's levels 0 to
+    /// 3, where 3 allows every step. `None` when the card sets none.
+    pub speaker_volume_limit: Option<u8>,
+    /// The same for headphones.
+    pub headphone_volume_limit: Option<u8>,
 }
 
 /// How the box joins its network.
@@ -249,6 +254,8 @@ impl Settings {
                 ears_skip: true,
                 update_url: None,
                 setup_password: None,
+                speaker_volume_limit: None,
+                headphone_volume_limit: None,
             },
             overridden: Overridden {
                 ssid: false,
@@ -341,6 +348,17 @@ fn parse_bool(value: &str) -> Result<bool, ConfigError> {
     }
 }
 
+/// Reads a volume limit level: one of `0`, `1`, `2` and `3`.
+fn parse_volume_limit(value: &str) -> Result<u8, ConfigError> {
+    match value {
+        "0" => Ok(0),
+        "1" => Ok(1),
+        "2" => Ok(2),
+        "3" => Ok(3),
+        _ => Err(ConfigError::MalformedValue),
+    }
+}
+
 /// Which settings were typed at the console, so a later card read does not
 /// undo them.
 ///
@@ -395,6 +413,9 @@ impl Overridden {
             } else {
                 card.setup_password
             },
+            // Not settable at the console, so always the card's.
+            speaker_volume_limit: card.speaker_volume_limit,
+            headphone_volume_limit: card.headphone_volume_limit,
         }
     }
 }
@@ -439,6 +460,8 @@ struct Fields {
     ears_skip: bool,
     update_url: Option<String<MAX_UPDATE_URL>>,
     setup_password: Option<String<MAX_PASSWORD>>,
+    speaker_volume_limit: Option<u8>,
+    headphone_volume_limit: Option<u8>,
 }
 
 impl Default for Fields {
@@ -450,6 +473,8 @@ impl Default for Fields {
             ears_skip: true,
             update_url: None,
             setup_password: None,
+            speaker_volume_limit: None,
+            headphone_volume_limit: None,
         }
     }
 }
@@ -495,6 +520,12 @@ impl Fields {
                 self.update_url =
                     Some(String::try_from(value).map_err(|_| ConfigError::ValueTooLong)?);
             }
+            "speaker_volume_limit" => {
+                self.speaker_volume_limit = Some(parse_volume_limit(strip_comment(value))?);
+            }
+            "headphone_volume_limit" => {
+                self.headphone_volume_limit = Some(parse_volume_limit(strip_comment(value))?);
+            }
             _ => {}
         }
         Ok(())
@@ -518,6 +549,8 @@ impl Fields {
             ears_skip: self.ears_skip,
             update_url: self.update_url,
             setup_password: self.setup_password,
+            speaker_volume_limit: self.speaker_volume_limit,
+            headphone_volume_limit: self.headphone_volume_limit,
         })
     }
 }
@@ -1140,6 +1173,53 @@ mod tests {
 
         // Then
         assert_eq!(c.security(), Security::Passphrase("hunter22"));
+    }
+
+    #[test]
+    fn a_volume_limit_is_read_for_each_output() {
+        // Given
+        let text = "ssid = A\nserver = s:1\nspeaker_volume_limit = 1\nheadphone_volume_limit = 0 # quiet\n";
+
+        // When
+        let c = Config::parse(text).unwrap();
+
+        // Then
+        assert_eq!(
+            (c.speaker_volume_limit, c.headphone_volume_limit),
+            (Some(1), Some(0))
+        );
+    }
+
+    #[test]
+    fn no_volume_limit_is_set_unless_the_card_sets_one() {
+        // Given
+        let text = "ssid = A\nserver = s:1\n";
+
+        // When
+        let c = Config::parse(text).unwrap();
+
+        // Then
+        assert_eq!(
+            (c.speaker_volume_limit, c.headphone_volume_limit),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn a_volume_limit_other_than_0_to_3_is_refused() {
+        // Given
+        let values = ["4", "-1", "three", ""];
+
+        // When
+        let refused = values.map(|value| {
+            Config::parse(&format!(
+                "ssid = A\nserver = s:1\nspeaker_volume_limit = {value}\n"
+            ))
+            .err()
+        });
+
+        // Then
+        assert_eq!(refused, [Some(ConfigError::MalformedValue); 4]);
     }
 
     #[test]
