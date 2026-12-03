@@ -296,7 +296,7 @@ mod tests {
     #[test]
     fn idle_on_a_healthy_pack_shows_ready() {
         // Given
-        let (playback, battery, charging) = (PlaybackKind::Idle, BatteryLevel::Full, false);
+        let (playback, battery, charging) = (PlaybackKind::Idle, BatteryLevel::Ok, false);
 
         // When
         let state = led_for(playback, battery, charging);
@@ -308,7 +308,7 @@ mod tests {
     #[test]
     fn fetching_outranks_ready() {
         // Given
-        let (playback, battery, charging) = (PlaybackKind::Fetching, BatteryLevel::Full, false);
+        let (playback, battery, charging) = (PlaybackKind::Fetching, BatteryLevel::Ok, false);
 
         // When
         let state = led_for(playback, battery, charging);
@@ -320,7 +320,7 @@ mod tests {
     #[test]
     fn a_failure_outranks_playback_state() {
         // Given
-        let (playback, battery, charging) = (PlaybackKind::Failed, BatteryLevel::Full, false);
+        let (playback, battery, charging) = (PlaybackKind::Failed, BatteryLevel::Ok, false);
 
         // When
         let state = led_for(playback, battery, charging);

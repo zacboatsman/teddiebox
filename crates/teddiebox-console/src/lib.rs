@@ -59,8 +59,8 @@ pub enum Command {
     DumpPcm { frames: u8 },
     /// Print one CSV line of battery telemetry every `seconds`, or stop if zero.
     ///
-    /// Raw readings only, with no levels or smoothing. Used to measure a
-    /// discharge and calibrate `BatteryConfig`.
+    /// Single readings only, with no levels or averaging. Used to record a
+    /// discharge.
     BatteryLog { seconds: u8 },
     /// Decode and play the first TAF file on the card.
     ///

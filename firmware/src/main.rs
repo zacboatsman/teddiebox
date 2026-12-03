@@ -39,7 +39,7 @@ use teddiebox_console::{MAX_PASSPHRASE, MAX_SSID};
 use teddiebox_core::heapless::String;
 
 use esp_backtrace as _;
-use esp_hal::analog::adc::{Adc, AdcConfig, Attenuation};
+use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcConfig, Attenuation};
 use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
 use esp_hal::i2c::master::{Config as I2cConfig, I2c};
 use esp_hal::i2s::master::{Channels, DataFormat, I2s, TdmConfig};
@@ -3008,7 +3008,9 @@ async fn main(spawner: Spawner) {
     // monitoring too: its access point runs the radio the whole time. Other
     // tasks are started after the branch.
     let mut adc_config = AdcConfig::new();
-    let battery = adc_config.enable_pin(p.GPIO9, Attenuation::_11dB);
+    // Stock's set-up: 2.5 dB and curve-fitting
+    // calibration, which its battery thresholds are in.
+    let battery = adc_config.enable_pin_with_cal::<_, AdcCalCurve<_>>(p.GPIO9, Attenuation::_2p5dB);
     let charger = adc_config.enable_pin(p.GPIO8, Attenuation::_11dB);
     spawner.spawn(battery::sense(Adc::new(p.ADC1, adc_config), battery, charger).unwrap());
 

@@ -15,9 +15,7 @@ use crate::{Event, TagUid};
 /// Consecutive readings of the same tag before it counts as arrived.
 ///
 /// Not calibrated: it trades how fast a placement feels against the risk of a
-/// false arrival. Compare
-/// [`BatteryConfig::readings_to_agree`](crate::BatteryConfig::readings_to_agree),
-/// which is 4 for a value that changes far more slowly.
+/// false arrival.
 pub const ARRIVALS_TO_AGREE: u8 = 2;
 
 /// Consecutive empty readings before a tag counts as gone.
