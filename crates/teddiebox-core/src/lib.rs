@@ -23,7 +23,7 @@ pub mod walk;
 pub mod wav;
 
 pub use battery::{BatteryConfig, BatteryLevel, BatteryModel};
-pub use led::{colour_for, led_for, PlaybackKind};
+pub use led::{brightness, colour_for, led_for, LedBrightness, PlaybackKind, FULL_BRIGHTNESS};
 pub use playback::{ContentIndex, Freshness, Playback, Unavailable};
 pub use types::*;
 pub use volume::{db_for, VolumeLimit, VolumeModel, START as START_VOLUME};

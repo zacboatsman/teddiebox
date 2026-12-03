@@ -65,6 +65,7 @@ use teddiebox_core::position::{self, MAX_POSITION};
 use teddiebox_core::sounds::{Language, Sound};
 use teddiebox_core::tone;
 
+use teddiebox_core::{brightness, LedBrightness, FULL_BRIGHTNESS};
 use teddiebox_core::{
     colour_for, Action, Core, CoreConfig, Ear, Event, Freshness, LedState, Output as AudioOutput,
     Position, PowerOffReason, TagUid, Unavailable, VolumeLimit,
@@ -748,6 +749,11 @@ fn set_ears_skip(value: bool) {
     critical_section::with(|cs| SETTINGS.borrow_ref_mut(cs).set_ears_skip(value));
 }
 
+/// How bright the LED settles, as the card last said.
+fn led_brightness() -> LedBrightness {
+    critical_section::with(|cs| SETTINGS.borrow_ref(cs).config().led_brightness).unwrap_or_default()
+}
+
 /// Whether a held ear should skip a chapter, as the card last said.
 ///
 /// Read on each press rather than once, because the card is mounted later:
@@ -942,7 +948,7 @@ async fn go_dark(board: &mut BoardPins<'_>, gates: &mut Gates, rgb: Option<&led:
     // doing this second would leave the LED lit.
     if let Some(rgb) = rgb {
         if let Ok(dark) = gates.led(board::Colour::Off) {
-            rgb.apply(&dark, board::LED_DUTY);
+            rgb.apply(&dark, FULL_BRIGHTNESS);
         }
     }
     board.apply_all(&gates.release_for_reset());
@@ -2768,7 +2774,7 @@ async fn sleep_if_pack_empty_on_wake(
     esp_println::println!("teddiebox: battery {mv} mV on wake — below the cutoff, going back");
     if let Some(rgb) = rgb {
         if let Ok(red) = gates.led(colour_for(LedState::BatteryCritical)) {
-            rgb.apply(&red, board::LED_DUTY);
+            rgb.apply(&red, FULL_BRIGHTNESS);
         }
     }
     Timer::after(Duration::from_secs(2)).await;
@@ -2855,20 +2861,33 @@ fn bring_up_i2c_bus(
     }
 }
 
-/// Shows whatever `LED_REQUEST` last asked for, in `shown`'s colour if the
-/// value is unreadable — an unknown value can only be a bug, and keeping the
-/// last colour is safer than going dark.
-fn update_led(rgb: Option<&led::Rgb<'_>>, gates: &mut Gates, shown: &mut LedState) {
+/// What the LED shows, and since when: the brightness follows the time.
+struct Shown {
+    state: LedState,
+    since: Instant,
+}
+
+/// Shows whatever `LED_REQUEST` last asked for, at the brightness its time
+/// on screen and the card's `led_brightness` give. Keeps `shown`'s state if
+/// the value is unreadable — an unknown value can only be a bug, and keeping
+/// the last colour is safer than going dark.
+fn update_led(rgb: Option<&led::Rgb<'_>>, gates: &mut Gates, shown: &mut Shown) {
     let Some(rgb) = rgb else {
         return;
     };
     if let Some(state) = LedState::from_code(LED_REQUEST.load(Ordering::Relaxed)) {
-        *shown = state;
+        if state != shown.state {
+            *shown = Shown {
+                state,
+                since: Instant::now(),
+            };
+        }
     }
+    let since_ms = u32::try_from(shown.since.elapsed().as_millis()).unwrap_or(u32::MAX);
     // Leave the LED dark rather than panic if the rail is ever off here
     // (no current path does that).
-    if let Ok(lit) = gates.led(colour_for(*shown)) {
-        rgb.apply(&lit, board::LED_DUTY);
+    if let Ok(lit) = gates.led(colour_for(shown.state)) {
+        rgb.apply(&lit, brightness(shown.state, led_brightness(), since_ms));
     }
 }
 
@@ -3072,7 +3091,10 @@ async fn main(spawner: Spawner) {
 
     // What the LED shows now, so a pass without a new request keeps the same
     // colour.
-    let mut shown = LedState::Booting;
+    let mut shown = Shown {
+        state: LedState::Booting,
+        since: Instant::now(),
+    };
 
     sleep_if_pack_empty_on_wake(&mut board, &mut gates, rgb.as_ref(), &mut lpwr).await;
 

@@ -200,12 +200,6 @@ pub enum Colour {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotPowered;
 
-/// How bright the indicator is lit, out of 255.
-///
-/// Dim on purpose, because the box sits in a child's room. The LED is steady,
-/// not pulsing; the colour carries the meaning.
-pub const LED_DUTY: u8 = 40;
-
 /// The codec's hardware reset line.
 pub const DAC_RESET: u8 = 26;
 

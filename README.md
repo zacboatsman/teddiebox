@@ -87,7 +87,9 @@ teddiebox uses the light as follows:
 | magenta | setup page running |
 | off | standby |
 
-The light is steady and dim.
+The light is steady. As on a stock box, a change shows at full brightness for
+three seconds; green and cyan then fade to `led_brightness`, and warnings stay
+fully lit.
 
 ## Missing compared to stock
 
@@ -133,6 +135,7 @@ Options:
 | `setup_password` | `teddiebox` | passphrase of the setup network, 8 to 63 characters, see [Setup mode](#changing-settings-without-an-sd-card-reader) |
 | `speaker_volume_limit` | `3` | loudest speaker volume, `0` to `3`: the steps up to 6, 9, 12 or all 15 |
 | `headphone_volume_limit` | `3` | the same for headphones |
+| `led_brightness` | `on` | how bright the light settles while idle or playing: `on`, `dimmed` or `off` |
 
 A file without `ssid` or `server` is rejected.
 
