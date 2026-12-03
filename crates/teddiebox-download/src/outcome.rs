@@ -4,6 +4,26 @@
 //! where the reducer decides what to do about it. Neither can call the other,
 //! so the result waits here, labelled with the figure it belongs to.
 
+/// Why a figure's story could not be produced.
+///
+/// Split by what the user can do about it: a network problem they can check,
+/// or a figure the server has no story for, which they cannot fix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unavailable {
+    /// Association, DHCP, TLS, the socket, a timeout, or a server that
+    /// answered with a fault of its own.
+    Unreachable,
+    /// The access point was there and turned the box away: the passphrase on
+    /// the card is not the one it wants.
+    ///
+    /// Use this only when sure. Anything uncertain belongs in
+    /// [`Unavailable::Unreachable`]: telling somebody their passphrase is
+    /// wrong when the router was just off makes them retype a correct one.
+    Refused,
+    /// The server was reached and has nothing for this figure.
+    NoContent,
+}
+
 /// How a download ended, only as detailed as the reducer needs.
 ///
 /// The console prints the exact error.
@@ -11,13 +31,8 @@
 pub enum Outcome {
     /// The bytes are on the card.
     Completed,
-    /// The server could not be reached, or could not be asked.
-    Unreachable,
-    /// The server was reached and has nothing filed under that figure.
-    NoContent,
-    /// The access point turned the box away: the card's passphrase is not its
-    /// one.
-    Refused,
+    /// There is no story, and why.
+    Failed(Unavailable),
 }
 
 /// The last download's outcome, and the figure it is about.
@@ -81,27 +96,33 @@ mod tests {
     fn a_report_replaces_an_unread_one() {
         // Given
         let mut outcomes = Outcomes::new();
-        outcomes.report(Outcome::Unreachable, FIGURE);
+        outcomes.report(Outcome::Failed(Unavailable::Unreachable), FIGURE);
 
         // When
-        outcomes.report(Outcome::Refused, FIGURE);
+        outcomes.report(Outcome::Failed(Unavailable::Refused), FIGURE);
 
         // Then
-        assert_eq!(outcomes.take(), Some((Outcome::Refused, FIGURE)));
+        assert_eq!(
+            outcomes.take(),
+            Some((Outcome::Failed(Unavailable::Refused), FIGURE))
+        );
     }
 
     #[test]
     fn a_report_if_silent_leaves_an_unread_report_alone() {
         // Given
         let mut outcomes = Outcomes::new();
-        outcomes.report(Outcome::NoContent, FIGURE);
+        outcomes.report(Outcome::Failed(Unavailable::NoContent), FIGURE);
 
         // When
-        let recorded = outcomes.report_if_silent(Outcome::Unreachable, FIGURE);
+        let recorded = outcomes.report_if_silent(Outcome::Failed(Unavailable::Unreachable), FIGURE);
 
         // Then
         assert!(!recorded);
-        assert_eq!(outcomes.take(), Some((Outcome::NoContent, FIGURE)));
+        assert_eq!(
+            outcomes.take(),
+            Some((Outcome::Failed(Unavailable::NoContent), FIGURE))
+        );
     }
 
     #[test]
@@ -110,11 +131,14 @@ mod tests {
         let mut outcomes = Outcomes::new();
 
         // When
-        let recorded = outcomes.report_if_silent(Outcome::Unreachable, FIGURE);
+        let recorded = outcomes.report_if_silent(Outcome::Failed(Unavailable::Unreachable), FIGURE);
 
         // Then
         assert!(recorded);
-        assert_eq!(outcomes.take(), Some((Outcome::Unreachable, FIGURE)));
+        assert_eq!(
+            outcomes.take(),
+            Some((Outcome::Failed(Unavailable::Unreachable), FIGURE))
+        );
     }
 
     #[test]
@@ -136,13 +160,16 @@ mod tests {
         // Given
         const OTHER: u64 = 0xE0_04_03_50_99_88_77_66;
         let mut outcomes = Outcomes::new();
-        outcomes.report(Outcome::NoContent, OTHER);
+        outcomes.report(Outcome::Failed(Unavailable::NoContent), OTHER);
 
         // When
-        let recorded = outcomes.report_if_silent(Outcome::Unreachable, FIGURE);
+        let recorded = outcomes.report_if_silent(Outcome::Failed(Unavailable::Unreachable), FIGURE);
 
         // Then
         assert!(recorded);
-        assert_eq!(outcomes.take(), Some((Outcome::Unreachable, FIGURE)));
+        assert_eq!(
+            outcomes.take(),
+            Some((Outcome::Failed(Unavailable::Unreachable), FIGURE))
+        );
     }
 }

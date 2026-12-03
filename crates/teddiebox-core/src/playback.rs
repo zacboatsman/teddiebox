@@ -1,5 +1,7 @@
 //! What the box is doing, and what placing or lifting a figure changes.
 
+pub use teddiebox_download::Unavailable;
+
 use crate::{Action, Actions, PlaybackKind, Position, Prompt, TagUid};
 
 /// Answers whether content is available locally, and where playback last
@@ -35,26 +37,6 @@ enum State {
     Fetching(TagUid),
     Playing(TagUid),
     Failed,
-}
-
-/// Why a figure's story could not be produced.
-///
-/// Split by what the user can do about it: a network problem they can check,
-/// or a figure the server has no story for, which they cannot fix.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Unavailable {
-    /// Association, DHCP, TLS, the socket, a timeout, or a server that
-    /// answered with a fault of its own.
-    Unreachable,
-    /// The access point was there and turned the box away: the passphrase on
-    /// the card is not the one it wants.
-    ///
-    /// Use this only when sure. Anything uncertain belongs in
-    /// [`Unavailable::Unreachable`]: telling somebody their passphrase is
-    /// wrong when the router was just off makes them retype a correct one.
-    Refused,
-    /// The server was reached and has nothing for this figure.
-    NoContent,
 }
 
 #[derive(Debug)]
