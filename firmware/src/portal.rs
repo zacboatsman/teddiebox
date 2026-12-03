@@ -27,9 +27,9 @@ use teddiebox_portal::submission::{examine, Submission};
 use teddiebox_portal::{dhcp, http, multipart, page, MAX_BODY, MAX_CONFIG};
 
 use crate::net;
-use crate::stack;
 use crate::storage::{CertificateError, Mounted};
 use crate::tls;
+use crate::{heap, stack};
 
 /// How long the box will sit with its radio up before restarting itself.
 ///
@@ -111,9 +111,10 @@ pub async fn run(
     let console = UartRx::new(uart, UartConfig::default().with_baudrate(115200))
         .map(|console| console.with_rx(rx));
 
-    // Setup mode has no `stack` command, so the stack use is printed on entry
-    // and on exit.
+    // Setup mode has no `stack` command, so the stack and heap use are
+    // printed on entry and on exit.
     stack::report();
+    heap::report();
 
     // Read first, because it sets the access point's passphrase. If anything
     // goes wrong (no card, unreadable or invalid file), use the published
@@ -183,6 +184,7 @@ pub async fn run(
     }
 
     stack::report();
+    heap::report();
     crate::drain_console();
     esp_hal::system::software_reset();
 }

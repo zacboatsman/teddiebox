@@ -167,7 +167,7 @@ Follow [Conventional Commits](https://www.conventionalcommits.org/):
   box. teddyCloud here is TLS-only and needs legacy renegotiation.
 - Code that takes a large value by value in `main`'s frame can overflow the
   stack on every boot and leave the box silent. Check the stack with the box's
-  `stack` command, not with `nm`.
+  `stack` command, not with `nm`. It also prints each heap's peak use.
 
 ## Pull requests
 

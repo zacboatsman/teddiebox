@@ -130,10 +130,10 @@ pub enum Command {
     /// Tests TLS on its own, separately from downloading, so a failure here
     /// points at the handshake, cipher suite or record layer.
     NetTls,
-    /// Report how deep the stack has ever gone.
+    /// Report how deep the stack has ever gone, and each heap's peak use.
     ///
     /// Needed to size anything that shares RAM with the stack, such as the
-    /// audio buffer.
+    /// audio buffer and the heap.
     StackReport,
     /// Report which slot booted and what `otadata` says about it.
     ///
