@@ -7,6 +7,7 @@ mod codec;
 mod commands;
 mod crash;
 mod flash;
+mod freshness;
 mod heap;
 mod i2c_bus;
 mod identity;
@@ -585,7 +586,7 @@ fn make_room(card: &storage::Mounted, keep: ContentPath) {
     esp_println::println!("teddiebox: card {free} of {size} bytes free — making room");
     loop {
         let mut survey = Survey::new(keep);
-        card.survey_downloads(&mut survey);
+        card.for_each_download(|path, order| survey.note(path, order));
         let Some(oldest) = survey.oldest() else {
             esp_println::println!("teddiebox: no download left to remove");
             return;
@@ -1397,6 +1398,7 @@ fn perform(action: Action, index: &CardIndex<'_>, token: Option<[u8; 32]>) {
 
         Action::ConnectNow => {
             esp_println::println!("teddiebox: plate connecting now, as asked");
+            freshness::list(index.card());
             if NET_REQUEST
                 .compare_exchange(
                     REQUEST_NONE,
@@ -1846,7 +1848,12 @@ async fn play_taf_story(
 /// Asks the net task to prime the connection once, the first time after the jingle that no figure is placed
 /// on the box. A figure already on the box does this work
 /// itself, and one placed during priming uses the same connection.
-fn maybe_prime_net(primed: &mut bool, configured: bool, placed: &Placed) {
+fn maybe_prime_net(
+    primed: &mut bool,
+    configured: bool,
+    placed: &Placed,
+    card: Option<&storage::Mounted>,
+) {
     if *primed
         || !configured
         || placed.figure().is_some()
@@ -1857,6 +1864,10 @@ fn maybe_prime_net(primed: &mut bool, configured: bool, placed: &Placed) {
         return;
     }
     *primed = true;
+    // What the freshness check after the prime asks about.
+    if let Some(card) = card {
+        freshness::list(card);
+    }
     if battery::pack_too_low_to_prime() {
         esp_println::println!("teddiebox: net not priming — the battery is low");
     } else if NET_REQUEST
@@ -2111,11 +2122,12 @@ async fn media(
         // the first network request in advance. A figure already on the box
         // does this work itself, and one placed during priming uses the same
         // connection.
-        maybe_prime_net(&mut primed, configured, &placed);
+        maybe_prime_net(&mut primed, configured, &placed, card.as_ref());
 
         // Every pass, not only when a figure moved: ear presses are
         // independent of the box.
         if let Some(mounted) = card.as_ref() {
+            freshness::mark(mounted);
             apply_ear_events(&mut reducer, mounted, placed.token());
         }
 
@@ -2238,9 +2250,10 @@ async fn serve_get_while_connected(
     }
 }
 
-/// Primes the TLS connection, if there is one, then checks for an update if
-/// the card names where to look. Says why the connection could not be
-/// primed, for the ear gesture that asked to connect now.
+/// Primes the TLS connection, if there is one, asks teddyCloud about the
+/// stories on the card (see [`freshness`]), then checks for an update if the
+/// card names where to look. Says why the connection could not be primed,
+/// for the ear gesture that asked to connect now.
 ///
 /// The one network task of every boot that starts with a box with no figure, so
 /// this is where the update check runs. A boot that starts with a figure on
@@ -2260,6 +2273,7 @@ async fn prime_while_connected(
                 "teddiebox: net primed in {} ms",
                 started.elapsed().as_millis()
             );
+            freshness::check(tls, stack, &config.server).await;
             Ok(())
         }
         Err(e) => {

@@ -44,7 +44,7 @@ use esp_hal::time::Rate;
 use static_cell::ConstStaticCell;
 use teddiebox_core::checksum::Crc32;
 use teddiebox_core::walk::{Action, Cursor, Found, MAX_DEPTH};
-use teddiebox_download::{hex8, parse_hex8, ContentPath, Sidecar, Survey, MAX_SIDECAR};
+use teddiebox_download::{hex8, parse_hex8, ContentPath, Sidecar, MAX_SIDECAR};
 use teddiebox_taf::{PageSource, PAGE_SIZE};
 
 /// Card initialisation runs at 400 kHz, which the SD specification requires
@@ -428,9 +428,9 @@ impl Mounted {
         self.volumes.free_space(self.volume).ok().flatten()
     }
 
-    /// Feeds `survey` every story the box downloaded: each
-    /// `CACHE/<directory>/<file>.MET`, with the order its sidecar holds.
-    pub fn survey_downloads(&self, survey: &mut Survey) {
+    /// Every story the box downloaded: each `CACHE/<directory>/<file>.MET`,
+    /// with the order its sidecar holds.
+    pub fn for_each_download(&self, mut found: impl FnMut(ContentPath, Option<u32>)) {
         let Ok(cache) = self.volumes.open_dir(self.root, CACHE_DIR) else {
             return;
         };
@@ -454,7 +454,7 @@ impl Mounted {
                     continue;
                 };
                 let order = self.read_order(dir, &entry.name);
-                survey.note(ContentPath { directory, file }, order);
+                found(ContentPath { directory, file }, order);
             }
             let _ = self.volumes.close_dir(dir);
         }
@@ -900,6 +900,30 @@ impl Mounted {
             Ok(()) | Err(embedded_sdmmc::Error::NotFound) => Ok(()),
             Err(_) => Err("the config file would not delete"),
         }
+    }
+
+    /// The audio id of the story at `CONTENT/<directory>/<file>`, from its
+    /// first bytes.
+    pub fn read_audio_id(&self, directory: u32, file: u32) -> Option<u32> {
+        let (raw, _) = self.open_content(directory, file).ok()?;
+        let mut start = [0u8; teddiebox_taf::AUDIO_ID_PREFIX];
+        let read = self.read(raw, &mut start);
+        self.close_file(raw);
+        teddiebox_taf::audio_id(&start[..read.ok()?])
+    }
+
+    /// Marks a download stale, so its next placement fetches it again.
+    pub fn mark_stale(&self, directory: u32, file: u32) -> Result<(), &'static str> {
+        let mut buffer = [0u8; MAX_SIDECAR];
+        let read = self
+            .read_sidecar(directory, file, &mut buffer)
+            .ok_or("the story's sidecar would not read")?;
+        let mut sidecar = core::str::from_utf8(&buffer[..read])
+            .ok()
+            .and_then(|text| Sidecar::parse(text).ok())
+            .ok_or("the story's sidecar is not one")?;
+        sidecar.stale = true;
+        self.write_sidecar(directory, file, sidecar.render().as_bytes())
     }
 
     /// Reads the crash report into `buffer`, cut short if it is longer, and

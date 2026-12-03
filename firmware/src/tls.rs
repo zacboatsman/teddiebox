@@ -722,6 +722,22 @@ pub async fn get_path(
     path: &str,
     sink: &mut dyn FnMut(&[u8]) -> bool,
 ) -> Result<u32, Error> {
+    let mut request = [0u8; 256];
+    let request_len = teddiebox_cloud::build_path_request(&mut request, path, server, None)
+        .map_err(Error::Cloud)?;
+    exchange(client, stack, server, &request[..request_len], sink).await
+}
+
+/// Sends `request`, a whole HTTP request, to `server`, passes the answer's
+/// body to `sink`, and returns how many bytes it carried. As for
+/// [`get_path`], `sink` returns `false` to stop.
+pub async fn exchange(
+    client: &Client,
+    stack: &Stack<'_>,
+    server: &str,
+    request: &[u8],
+    sink: &mut dyn FnMut(&[u8]) -> bool,
+) -> Result<u32, Error> {
     let mut name = [0u8; MAX_NAME];
     let (_host, address, port) = resolve(stack, server, &mut name).await?;
 
@@ -733,13 +749,9 @@ pub async fn get_path(
     let mut session = client.session(socket, true).map_err(Error::Handshake)?;
     handshake(client, &mut session).await?;
 
-    let mut request = [0u8; 256];
-    let request_len = teddiebox_cloud::build_path_request(&mut request, path, server, None)
-        .map_err(Error::Cloud)?;
-
     let mut buf = [0u8; 1024];
     let mut wire = Reporting::new(&mut session);
-    let opened = stream::begin_prepared(&mut wire, &request[..request_len], &mut buf).await;
+    let opened = stream::begin_prepared(&mut wire, request, &mut buf).await;
     let (body_length, prefix) = match opened.map_err(|e| wire.explain(e))? {
         Begun::NotFound | Begun::Unchanged => return Err(Error::NoContent),
         Begun::Content {
