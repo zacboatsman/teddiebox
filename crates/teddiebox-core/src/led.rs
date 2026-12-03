@@ -5,6 +5,7 @@
 
 use crate::{BatteryLevel, LedState};
 use teddiebox_board::Colour;
+pub use teddiebox_config::LedBrightness;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackKind {
@@ -64,10 +65,101 @@ pub const fn colour_for(state: LedState) -> Colour {
     }
 }
 
+/// The LED fully lit, out of 255.
+pub const FULL_BRIGHTNESS: u8 = 255;
+
+/// How long a steady state shows at full brightness, then how long it takes to
+/// fade to the setting, as stock does.
+const FULL_FOR_MS: u32 = 3_000;
+const FADE_MS: u32 = 2_000;
+
+/// How bright the LED is, out of 255, `since_ms` after it began showing
+/// `state`.
+///
+/// Only the steady states settle at `setting`, as stock's status patterns do;
+/// warnings stay fully lit, so the setting never hides one.
+pub fn brightness(state: LedState, setting: LedBrightness, since_ms: u32) -> u8 {
+    let steady = matches!(
+        state,
+        LedState::Ready | LedState::Playing | LedState::Charging
+    );
+    if !steady || since_ms < FULL_FOR_MS {
+        return FULL_BRIGHTNESS;
+    }
+    // Stock dims each channel to 13/128 of full.
+    let settled = match setting {
+        LedBrightness::On => FULL_BRIGHTNESS,
+        LedBrightness::Dimmed => (u32::from(FULL_BRIGHTNESS) * 13 / 128) as u8,
+        LedBrightness::Off => 0,
+    };
+    let faded = (since_ms - FULL_FOR_MS).min(FADE_MS);
+    let drop = u32::from(FULL_BRIGHTNESS - settled) * faded / FADE_MS;
+    FULL_BRIGHTNESS - drop as u8
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use teddiebox_board::Colour;
+
+    /// As stock does: a new steady state shows at full
+    /// brightness for three seconds, whatever the setting.
+    #[test]
+    fn a_new_steady_state_shows_at_full_brightness_for_three_seconds() {
+        // Given
+        let (state, setting) = (LedState::Playing, LedBrightness::Off);
+
+        // When
+        let levels = [0, 2_999].map(|since| brightness(state, setting, since));
+
+        // Then
+        assert_eq!(levels, [255, 255]);
+    }
+
+    #[test]
+    fn then_it_fades_over_two_seconds() {
+        // Given
+        let (state, setting) = (LedState::Ready, LedBrightness::Off);
+
+        // When
+        let halfway = brightness(state, setting, 4_000);
+
+        // Then
+        assert_eq!(halfway, 128);
+    }
+
+    /// Stock's settings: full, 13/128 of full, or dark.
+    #[test]
+    fn it_settles_at_the_setting() {
+        // Given
+        let settings = [LedBrightness::On, LedBrightness::Dimmed, LedBrightness::Off];
+
+        // When
+        let settled = settings.map(|setting| brightness(LedState::Charging, setting, 5_000));
+
+        // Then
+        assert_eq!(settled, [255, 25, 0]);
+    }
+
+    /// Like stock's warning patterns, warnings are never dimmed.
+    #[test]
+    fn a_warning_stays_at_full_brightness() {
+        // Given
+        let warnings = [
+            LedState::Booting,
+            LedState::Fetching,
+            LedState::BatteryLow,
+            LedState::BatteryCritical,
+            LedState::Error,
+            LedState::Setup,
+        ];
+
+        // When
+        let levels = warnings.map(|state| brightness(state, LedBrightness::Off, 60_000));
+
+        // Then
+        assert_eq!(levels, [255; 6]);
+    }
 
     #[test]
     fn each_state_shows_the_colour_it_was_given() {

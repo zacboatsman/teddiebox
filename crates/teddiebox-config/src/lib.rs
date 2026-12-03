@@ -78,6 +78,19 @@ pub struct Config {
     pub speaker_volume_limit: Option<u8>,
     /// The same for headphones.
     pub headphone_volume_limit: Option<u8>,
+    /// How bright the light settles while the box is idle or playing. `None`
+    /// when the card sets none.
+    pub led_brightness: Option<LedBrightness>,
+}
+
+/// How bright the light settles while the box is idle or playing: stock's
+/// three settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LedBrightness {
+    #[default]
+    On,
+    Dimmed,
+    Off,
 }
 
 /// How the box joins its network.
@@ -256,6 +269,7 @@ impl Settings {
                 setup_password: None,
                 speaker_volume_limit: None,
                 headphone_volume_limit: None,
+                led_brightness: None,
             },
             overridden: Overridden {
                 ssid: false,
@@ -416,6 +430,7 @@ impl Overridden {
             // Not settable at the console, so always the card's.
             speaker_volume_limit: card.speaker_volume_limit,
             headphone_volume_limit: card.headphone_volume_limit,
+            led_brightness: card.led_brightness,
         }
     }
 }
@@ -462,6 +477,7 @@ struct Fields {
     setup_password: Option<String<MAX_PASSWORD>>,
     speaker_volume_limit: Option<u8>,
     headphone_volume_limit: Option<u8>,
+    led_brightness: Option<LedBrightness>,
 }
 
 impl Default for Fields {
@@ -475,6 +491,7 @@ impl Default for Fields {
             setup_password: None,
             speaker_volume_limit: None,
             headphone_volume_limit: None,
+            led_brightness: None,
         }
     }
 }
@@ -526,6 +543,14 @@ impl Fields {
             "headphone_volume_limit" => {
                 self.headphone_volume_limit = Some(parse_volume_limit(strip_comment(value))?);
             }
+            "led_brightness" => {
+                self.led_brightness = Some(match strip_comment(value) {
+                    "on" => LedBrightness::On,
+                    "dimmed" => LedBrightness::Dimmed,
+                    "off" => LedBrightness::Off,
+                    _ => return Err(ConfigError::MalformedValue),
+                });
+            }
             _ => {}
         }
         Ok(())
@@ -551,6 +576,7 @@ impl Fields {
             setup_password: self.setup_password,
             speaker_volume_limit: self.speaker_volume_limit,
             headphone_volume_limit: self.headphone_volume_limit,
+            led_brightness: self.led_brightness,
         })
     }
 }
@@ -1220,6 +1246,43 @@ mod tests {
 
         // Then
         assert_eq!(refused, [Some(ConfigError::MalformedValue); 4]);
+    }
+
+    #[test]
+    fn the_led_brightness_is_read_when_the_card_sets_it() {
+        // Given
+        let values = ["on", "dimmed", "off"];
+
+        // When
+        let read = values.map(|value| {
+            Config::parse(&format!(
+                "ssid = A\nserver = s:1\nled_brightness = {value}\n"
+            ))
+            .unwrap()
+            .led_brightness
+        });
+
+        // Then
+        assert_eq!(
+            read,
+            [
+                Some(LedBrightness::On),
+                Some(LedBrightness::Dimmed),
+                Some(LedBrightness::Off)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unknown_led_brightness_is_refused() {
+        // Given
+        let text = "ssid = A\nserver = s:1\nled_brightness = bright\n";
+
+        // When
+        let parsed = Config::parse(text);
+
+        // Then
+        assert_eq!(parsed.err(), Some(ConfigError::MalformedValue));
     }
 
     #[test]

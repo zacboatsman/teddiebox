@@ -13,8 +13,8 @@ use embassy_time::{Duration, Timer};
 use esp_hal::gpio::{Level, Output, OutputConfig};
 use esp_hal::peripherals::{GPIO34, GPIO35, GPIO36, GPIO38, GPIO44, SPI2, UART0, WIFI};
 use esp_hal::spi::master::Spi;
-use teddiebox_board::{self as board, Gates, Rail};
-use teddiebox_core::{colour_for, LedState};
+use teddiebox_board::{Gates, Rail};
+use teddiebox_core::{colour_for, LedState, FULL_BRIGHTNESS};
 
 use crate::pins::BoardPins;
 use crate::{audio, battery, led, net, portal, storage};
@@ -84,7 +84,7 @@ pub(crate) async fn enter(
     let paint = |state: LedState| {
         if let Some(rgb) = rgb {
             if let Ok(lit) = gates.led(colour_for(state)) {
-                rgb.apply(&lit, board::LED_DUTY);
+                rgb.apply(&lit, FULL_BRIGHTNESS);
             }
         }
     };

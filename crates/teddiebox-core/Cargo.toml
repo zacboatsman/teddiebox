@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 teddiebox-board = { path = "../teddiebox-board" }
+teddiebox-config = { path = "../teddiebox-config" }
 teddiebox-download = { path = "../teddiebox-download" }
 heapless.workspace = true
 
