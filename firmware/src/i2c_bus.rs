@@ -1,5 +1,5 @@
 //! The task that owns the shared I2C bus: it brings up the codec, detects
-//! slaps on the accelerometer, and carries out the codec requests (volume,
+//! slaps and tilts on the accelerometer, and carries out the codec requests (volume,
 //! speaker, output stages, register overrides) that other tasks post to
 //! [`crate::codec`].
 
@@ -52,7 +52,7 @@ pub(crate) async fn i2c_bus(
         }
 
         if let Some(motion) = &mut motion {
-            motion.rearm();
+            motion.pass();
         }
         codec.pass();
 
@@ -100,5 +100,5 @@ pub(crate) fn scan_i2c(i2c: &mut I2c<'_, esp_hal::Blocking>) {
 /// it runs again anyway.
 ///
 /// Short, because the pass also re-arms the click detector after a console
-/// change and polls the headset.
+/// change, polls the headset and reads the tilt.
 pub(crate) const PASS_MS: u64 = 200;

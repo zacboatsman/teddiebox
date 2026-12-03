@@ -1,5 +1,5 @@
-//! The accelerometer: finding it, arming its click detection, and turning
-//! clicks into slaps for the reducer.
+//! The accelerometer: finding it, arming its click detection, turning clicks
+//! into slaps for the reducer, and telling it when the box leans.
 
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU8, Ordering};
@@ -24,6 +24,11 @@ pub(crate) struct Motion<'a> {
     slap: SlapArm,
     /// When the last slap was sent; see [`SLAP_REFRACTORY`].
     last_slap: Option<Instant>,
+    /// Passes since the tilt was last read; see [`TILT_EVERY`].
+    since_tilt: u32,
+    /// Set once a failed tilt read is reported, so a failing chip does not
+    /// print every second.
+    tilt_failed: bool,
 }
 
 impl<'a> Motion<'a> {
@@ -60,12 +65,55 @@ impl<'a> Motion<'a> {
             irq,
             slap,
             last_slap: None,
+            since_tilt: 0,
+            tilt_failed: false,
         })
     }
 
-    /// Re-arms the detector if the console changed its settings.
-    pub(crate) fn rearm(&mut self) {
+    /// One pass of the bus task's loop: re-arms the detector if the console
+    /// changed its settings, and reads the tilt every [`TILT_EVERY`] passes.
+    pub(crate) fn pass(&mut self) {
         self.slap.rearm(&mut self.accel);
+        self.since_tilt += 1;
+        if self.since_tilt < TILT_EVERY {
+            return;
+        }
+        self.since_tilt = 0;
+        self.poll_tilt();
+    }
+
+    /// Tells the reducer which way the box leans, if it does, from the
+    /// samples in the FIFO, as stock firmware does.
+    ///
+    /// Not while a click waits: its side is read from the FIFO after it, and
+    /// emptying the FIFO now would leave too few samples.
+    fn poll_tilt(&mut self) {
+        if self.irq.is_high() {
+            return;
+        }
+        let mut samples = [[0i16; 3]; FIFO_DEPTH];
+        let n = match self.accel.fifo_mg(&mut samples) {
+            Ok(n) => {
+                self.tilt_failed = false;
+                n
+            }
+            Err(_) => {
+                if !self.tilt_failed {
+                    esp_println::println!("teddiebox: LIS3DH tilt read failed");
+                    self.tilt_failed = true;
+                }
+                return;
+            }
+        };
+        let Some(side) = board::tilt(&samples[..n]) else {
+            return;
+        };
+        if inputs::INPUT_EVENTS
+            .try_send(Event::Tilt(side, Instant::now().as_millis()))
+            .is_err()
+        {
+            esp_println::println!("teddiebox: input queue full, tilt dropped");
+        }
     }
 
     /// Waits for a click.
@@ -247,6 +295,11 @@ pub(crate) static SLAP_THRESHOLD: AtomicU8 = AtomicU8::new(100);
 /// The click is still read and cleared during the window; only the action is
 /// skipped. Leaving it unread would keep a stale click for the next slap.
 const SLAP_REFRACTORY: Duration = Duration::from_millis(400);
+
+/// Passes of the bus task's loop between tilt reads: five of about
+/// [`PASS_MS`](crate::i2c_bus::PASS_MS), so about once a second, as on stock
+///.
+const TILT_EVERY: u32 = 5;
 
 /// How long after a click the FIFO is read: stock's 40 ms.
 const SLAP_SETTLE: Duration = Duration::from_millis(40);

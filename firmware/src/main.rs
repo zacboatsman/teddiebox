@@ -1216,6 +1216,16 @@ fn perform(action: Action, index: &CardIndex<'_>, token: Option<[u8; 32]>) {
             audio::SKIP.store(audio::SKIP_RESTART, Ordering::Relaxed);
         }
 
+        Action::Rewind => {
+            esp_println::println!("teddiebox: rewind");
+            audio::SKIP.store(audio::SKIP_REWIND, Ordering::Relaxed);
+        }
+
+        Action::FastForward => {
+            esp_println::println!("teddiebox: fast-forward");
+            audio::SKIP.store(audio::SKIP_FAST_FORWARD, Ordering::Relaxed);
+        }
+
         Action::AbortFetch => {
             esp_println::println!("teddiebox: plate abandoning the download");
             transfer(Transfer::abort);

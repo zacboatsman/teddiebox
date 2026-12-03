@@ -1,8 +1,9 @@
-//! The box's short sounds for the ears and skips: the cues.
+//! The box's short sounds for the ears, skips and seeks: the cues.
 //!
-//! Generated as they play rather than read from the card. The notes, lengths
-//! and envelope were measured from recordings of a stock box and confirmed by
-//! ear against them.
+//! Generated as they play rather than read from the card. The skip and volume
+//! cues' notes, lengths and envelope were measured from recordings of a stock
+//! box and confirmed by ear against them; the seek tones are stock
+//! firmware's.
 //!
 //! `no_std` has no `sin`, `cos` or `exp`, so each tone is a resonator (two
 //! multiplies per sample) started from short series for the few constants it
@@ -15,7 +16,7 @@ pub const SAMPLE_RATE_HZ: u32 = 48_000;
 /// a playing story, at every volume step: clearly heard, never startling.
 pub const CUE_PEAK: i16 = 16_384;
 
-/// A sound the box makes about a press.
+/// A sound the box makes about a press or a tilt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cue {
     /// D5 then G5: the story moves on a chapter.
@@ -26,6 +27,10 @@ pub enum Cue {
     VolumeDown,
     /// Two short beeps: the volume is already at its top or bottom.
     VolumeLimit,
+    /// Four falling notes: a tilt moves the story back.
+    Rewind,
+    /// Four rising notes: a tilt moves the story on.
+    FastForward,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -62,6 +67,13 @@ const SKIP_SECOND: u32 = 4_070;
 const BEEP: u32 = 960;
 /// 30 ms between the two limit beeps.
 const LIMIT_GAP: u32 = 1_440;
+/// 100 ms, the length of each seek note.
+const SEEK_NOTE: u32 = 4_800;
+
+/// The seek tones' peak, 8 dB under [`CUE_PEAK`]. Stock firmware plays them
+/// three volume steps below the skip tones, which is 9 dB on the speaker
+/// and 6 dB on headphones at most steps.
+const SEEK_PEAK: i16 = 6_523;
 
 static SKIP_FORWARD: [Segment; 3] = [
     Segment::Note {
@@ -105,6 +117,44 @@ static VOLUME_LIMIT: [Segment; 3] = [
     },
 ];
 
+/// Stock firmware's tones 5 and 6.
+static REWIND: [Segment; 4] = [
+    Segment::Beep {
+        hz: 932.0,
+        frames: SEEK_NOTE,
+    },
+    Segment::Beep {
+        hz: 880.0,
+        frames: SEEK_NOTE,
+    },
+    Segment::Beep {
+        hz: 831.0,
+        frames: SEEK_NOTE,
+    },
+    Segment::Beep {
+        hz: 784.0,
+        frames: SEEK_NOTE,
+    },
+];
+static FAST_FORWARD: [Segment; 4] = [
+    Segment::Beep {
+        hz: 784.0,
+        frames: SEEK_NOTE,
+    },
+    Segment::Beep {
+        hz: 831.0,
+        frames: SEEK_NOTE,
+    },
+    Segment::Beep {
+        hz: 880.0,
+        frames: SEEK_NOTE,
+    },
+    Segment::Beep {
+        hz: 932.0,
+        frames: SEEK_NOTE,
+    },
+];
+
 /// The skip notes' 2nd and 3rd harmonics: −26 dB and −42 dB.
 const SECOND_HARMONIC: f32 = 0.050_12;
 const THIRD_HARMONIC: f32 = 0.007_94;
@@ -124,6 +174,19 @@ impl Cue {
             Cue::VolumeUp => &VOLUME_UP,
             Cue::VolumeDown => &VOLUME_DOWN,
             Cue::VolumeLimit => &VOLUME_LIMIT,
+            Cue::Rewind => &REWIND,
+            Cue::FastForward => &FAST_FORWARD,
+        }
+    }
+
+    fn peak(self) -> i16 {
+        match self {
+            Cue::Rewind | Cue::FastForward => SEEK_PEAK,
+            Cue::SkipForward
+            | Cue::SkipBack
+            | Cue::VolumeUp
+            | Cue::VolumeDown
+            | Cue::VolumeLimit => CUE_PEAK,
         }
     }
 
@@ -137,6 +200,7 @@ impl Cue {
         let segments = self.segments();
         let mut samples = CueSamples {
             segments,
+            peak: f32::from(self.peak()),
             index: 0,
             frame: 0,
             tones: [Resonator::SILENT; 3],
@@ -154,6 +218,8 @@ impl Cue {
             Cue::VolumeUp => 3,
             Cue::VolumeDown => 4,
             Cue::VolumeLimit => 5,
+            Cue::Rewind => 6,
+            Cue::FastForward => 7,
         }
     }
 
@@ -165,6 +231,8 @@ impl Cue {
             3 => Some(Cue::VolumeUp),
             4 => Some(Cue::VolumeDown),
             5 => Some(Cue::VolumeLimit),
+            6 => Some(Cue::Rewind),
+            7 => Some(Cue::FastForward),
             _ => None,
         }
     }
@@ -174,6 +242,8 @@ impl Cue {
 #[derive(Debug, Clone)]
 pub struct CueSamples {
     segments: &'static [Segment],
+    /// The cue's loudest sample.
+    peak: f32,
     index: usize,
     frame: u32,
     /// The fundamental and, for notes, the 2nd and 3rd harmonics.
@@ -254,7 +324,7 @@ impl CueSamples {
                 wave / NOTE_HEADROOM * envelope * edge(n, frames)
             }
         };
-        Some((level * f32::from(CUE_PEAK)) as i16)
+        Some((level * self.peak) as i16)
     }
 }
 
@@ -325,12 +395,14 @@ mod tests {
 
     use super::*;
 
-    const ALL: [Cue; 5] = [
+    const ALL: [Cue; 7] = [
         Cue::SkipForward,
         Cue::SkipBack,
         Cue::VolumeUp,
         Cue::VolumeDown,
         Cue::VolumeLimit,
+        Cue::Rewind,
+        Cue::FastForward,
     ];
 
     /// The whole cue, as the left channel.
@@ -384,9 +456,10 @@ mod tests {
         samples.iter().map(|s| s.saturating_abs()).max().unwrap()
     }
 
-    /// Lengths measured from recordings of a stock box, in frames at 48 kHz.
+    /// Lengths measured from recordings of a stock box, in frames at 48 kHz,
+    /// and for the seek tones, four of stock firmware's 100 ms notes.
     #[test]
-    fn each_cue_lasts_as_long_as_the_recording() {
+    fn each_cue_lasts_as_long_as_stocks() {
         // Given
         let cues = ALL;
 
@@ -402,8 +475,48 @@ mod tests {
                 (Cue::VolumeUp, 960),
                 (Cue::VolumeDown, 960),
                 (Cue::VolumeLimit, 3_360),
+                (Cue::Rewind, 19_200),
+                (Cue::FastForward, 19_200),
             ]
         );
+    }
+
+    /// As stock firmware plays them: tone 5 falls through 932, 880, 831 and
+    /// 784 Hz, tone 6 rises through them.
+    #[test]
+    fn the_seek_tones_step_through_stocks_four_notes() {
+        // Given
+        let (rewind, forward) = (Cue::Rewind, Cue::FastForward);
+
+        // When
+        let (rewind, forward) = (render(rewind), render(forward));
+
+        // Then
+        for (note, (back, on)) in rewind
+            .chunks(4_800)
+            .zip(forward.chunks(4_800).rev())
+            .enumerate()
+        {
+            let hz = [932.0, 880.0, 831.0, 784.0][note];
+            assert_pitch(back, hz);
+            assert_pitch(on, hz);
+        }
+    }
+
+    /// Stock plays them three volume steps below the skip tones: 8 dB under the
+    /// 16,384 peak is 6,523.
+    #[test]
+    fn the_seek_tones_play_8_db_below_the_peak() {
+        // Given
+        let cues = [Cue::Rewind, Cue::FastForward];
+
+        // When
+        let peaks = cues.map(|cue| peak(&render(cue)));
+
+        // Then
+        for loudest in peaks {
+            assert!((6_197..=6_523).contains(&loudest), "peaks at {loudest}");
+        }
     }
 
     #[test]
@@ -721,6 +834,8 @@ mod tests {
                 (Cue::VolumeUp, 3),
                 (Cue::VolumeDown, 4),
                 (Cue::VolumeLimit, 5),
+                (Cue::Rewind, 6),
+                (Cue::FastForward, 7),
             ]
         );
     }
@@ -741,7 +856,7 @@ mod tests {
     #[test]
     fn a_byte_that_names_no_cue_is_refused() {
         // Given
-        let strays = [0, 6];
+        let strays = [0, 8];
 
         // When
         let cues = strays.map(Cue::from_code);
