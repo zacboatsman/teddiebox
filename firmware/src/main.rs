@@ -3,6 +3,7 @@
 
 mod audio;
 mod battery;
+mod codec;
 mod commands;
 mod flash;
 mod heap;
@@ -12,6 +13,7 @@ mod index;
 mod inputs;
 mod led;
 mod libc_shim;
+mod motion;
 mod net;
 mod nfc;
 mod ota;
@@ -947,7 +949,7 @@ async fn sleep_now(lpwr: &mut Option<LPWR<'static>>) -> Result<(), &'static str>
 /// Shared by the box turning itself off and the console asking it to, so the
 /// order is only written once.
 async fn go_dark(board: &mut BoardPins<'_>, gates: &mut Gates, rgb: Option<&led::Rgb<'_>>) {
-    i2c_bus::quieten_codec().await;
+    codec::quieten_codec().await;
     // Before the rail goes down, not after. LEDC keeps driving the LED on its
     // own, and `Gates::led` refuses once the peripherals rail is down, so
     // doing this second would leave the LED lit.
@@ -1137,7 +1139,7 @@ fn perform(action: Action, index: &CardIndex<'_>, token: Option<[u8; 32]>) {
             // The storage rail is already on, or the card would not be
             // mounted. The output is asked for here, ahead of the request, so
             // its power-up overlaps the card's first reads.
-            i2c_bus::request_output(i2c_bus::OUTPUT_UP);
+            codec::request_output(codec::OUTPUT_UP);
             REQUEST.store(request, Ordering::Relaxed);
         }
 
@@ -1152,7 +1154,7 @@ fn perform(action: Action, index: &CardIndex<'_>, token: Option<[u8; 32]>) {
         // the level in dB.
         Action::SetVolume { step, db } => {
             esp_println::println!("teddiebox: volume step {} — {db} dB", step.0);
-            i2c_bus::VOLUME_REQUEST.store(db, Ordering::Relaxed);
+            codec::VOLUME_REQUEST.store(db, Ordering::Relaxed);
         }
 
         // Only mutes or unmutes the class-D driver; `HEADPHONES_IN` is left
@@ -1169,10 +1171,10 @@ fn perform(action: Action, index: &CardIndex<'_>, token: Option<[u8; 32]>) {
             // `SPEAKER_RESUME` rather than a plain unmute: a story started
             // with headphones in never powered the amplifier. The click of
             // powering it is acceptable just after a plug was pulled.
-            i2c_bus::SPEAKER_REQUEST.store(
+            codec::SPEAKER_REQUEST.store(
                 match output {
-                    AudioOutput::Speaker => i2c_bus::SPEAKER_RESUME,
-                    AudioOutput::Headphones => i2c_bus::SPEAKER_MUTE,
+                    AudioOutput::Speaker => codec::SPEAKER_RESUME,
+                    AudioOutput::Headphones => codec::SPEAKER_MUTE,
                 },
                 Ordering::Relaxed,
             );
@@ -1473,10 +1475,10 @@ async fn play_idle_cue(
     // Asked for even when the output reads as up: it replaces a power-down
     // the idle loop may have queued a moment ago, and costs nothing when the
     // output really is up.
-    i2c_bus::request_output(i2c_bus::OUTPUT_UP);
-    if !i2c_bus::OUTPUT_IS_UP.load(Ordering::Relaxed) {
+    codec::request_output(codec::OUTPUT_UP);
+    if !codec::OUTPUT_IS_UP.load(Ordering::Relaxed) {
         let asked = Instant::now();
-        while !i2c_bus::OUTPUT_IS_UP.load(Ordering::Relaxed) {
+        while !codec::OUTPUT_IS_UP.load(Ordering::Relaxed) {
             if asked.elapsed() >= OUTPUT_UP_WAIT {
                 esp_println::println!("teddiebox: cue {cue:?} — the output did not come up");
                 return false;
@@ -1544,7 +1546,7 @@ async fn play_story(
     // The idle loop may have asked for a power-down in the moment before
     // this request arrived; this undoes it. Harmless when the output is
     // already up.
-    i2c_bus::request_output(i2c_bus::OUTPUT_UP);
+    codec::request_output(codec::OUTPUT_UP);
     *quiet_since = None;
 
     // Set while feeding the DMA, so the download leaves the radio alone.
@@ -1717,7 +1719,7 @@ async fn handle_idle(
     if quiet_since.is_some_and(|since| since.elapsed() >= OUTPUT_LINGER)
         && REQUEST.load(Ordering::Relaxed) == REQUEST_NONE
     {
-        i2c_bus::request_output(i2c_bus::OUTPUT_DOWN);
+        codec::request_output(codec::OUTPUT_DOWN);
         *quiet_since = None;
     }
     // Serviced when idle, so a download progresses in the gaps without
@@ -2778,7 +2780,7 @@ fn start_pending_sound(board: &mut BoardPins<'_>, gates: &mut Gates) {
         return;
     }
     board.apply(gates.power(Rail::Storage, true));
-    i2c_bus::request_output(i2c_bus::OUTPUT_UP);
+    codec::request_output(codec::OUTPUT_UP);
     CONTENT_DIRECTORY.store(LANGUAGE.content_directory(), Ordering::Relaxed);
     CONTENT_FILE.store(pending, Ordering::Relaxed);
     // Set here rather than by the media task, so there is no moment when
@@ -3074,14 +3076,14 @@ async fn main(spawner: Spawner) {
         //
         // It also hides the click of powering the class-D amplifier, as the
         // original firmware does.
-        if startup_pending && i2c_bus::CODEC_READY.load(Ordering::Relaxed) {
+        if startup_pending && codec::CODEC_READY.load(Ordering::Relaxed) {
             startup_pending = false;
             SOUND_REQUEST.store(Sound::Startup.file(), Ordering::Relaxed);
             STARTUP_SOUNDED.store(true, Ordering::Relaxed);
         }
 
         if !boot_confirmed
-            && i2c_bus::CODEC_READY.load(Ordering::Relaxed)
+            && codec::CODEC_READY.load(Ordering::Relaxed)
             && CARD_MOUNTED.load(Ordering::Relaxed)
         {
             boot_confirmed = true;
