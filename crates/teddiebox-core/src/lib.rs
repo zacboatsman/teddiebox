@@ -65,8 +65,6 @@ pub enum Event {
         under_load: bool,
     },
     Charger(bool),
-    /// The current track reached its end.
-    TrackFinished,
     /// The story played to its end. Sent by the playback task.
     PlaybackEnded,
     /// Content for this tag is now available locally.
@@ -314,7 +312,7 @@ impl Core {
             | Event::Headphones(_) => {
                 self.last_activity = self.last_tick;
             }
-            Event::Battery { .. } | Event::Charger(_) | Event::TrackFinished => {}
+            Event::Battery { .. } | Event::Charger(_) => {}
         }
     }
 
@@ -367,10 +365,6 @@ impl Core {
 
             Event::Charger(on) => {
                 self.charging = on;
-            }
-
-            Event::TrackFinished => {
-                let _ = actions.push(Action::NextTrack);
             }
 
             Event::PlaybackEnded => extend(actions, self.playback.on_playback_ended()),
