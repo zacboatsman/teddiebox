@@ -415,13 +415,7 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        let mut ssid: Option<String<MAX_SSID>> = None;
-        let mut password: String<MAX_PASSWORD> = String::new();
-        let mut server: Option<String<MAX_SERVER>> = None;
-        let mut ears_skip = true;
-        let mut update_url: Option<String<MAX_UPDATE_URL>> = None;
-        let mut setup_password: Option<String<MAX_PASSWORD>> = None;
-
+        let mut fields = Fields::default();
         for raw in text.lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -431,86 +425,101 @@ impl Config {
             let Some((key, value)) = line.split_once('=') else {
                 return Err(ConfigError::MalformedLine);
             };
-            apply_line(
-                key.trim(),
-                value.trim(),
-                &mut ssid,
-                &mut password,
-                &mut server,
-                &mut ears_skip,
-                &mut update_url,
-                &mut setup_password,
-            )?;
+            fields.apply(key.trim(), value.trim())?;
         }
-
-        // An empty key counts as missing. An empty password is allowed, for
-        // open networks.
-        Ok(Config {
-            ssid: ssid
-                .filter(|s| !s.is_empty())
-                .ok_or(ConfigError::MissingSsid)?,
-            password,
-            server: server
-                .filter(|s| !s.is_empty())
-                .ok_or(ConfigError::MissingServer)?,
-            ears_skip,
-            update_url,
-            setup_password,
-        })
+        fields.finish()
     }
 }
 
-/// Applies one `key=value` line to the fields being built.
-///
-/// Unknown keys are ignored, so a newer config file works with older
-/// firmware.
-#[allow(clippy::too_many_arguments)]
-fn apply_line(
-    key: &str,
-    value: &str,
-    ssid: &mut Option<String<MAX_SSID>>,
-    password: &mut String<MAX_PASSWORD>,
-    server: &mut Option<String<MAX_SERVER>>,
-    ears_skip: &mut bool,
-    update_url: &mut Option<String<MAX_UPDATE_URL>>,
-    setup_password: &mut Option<String<MAX_PASSWORD>>,
-) -> Result<(), ConfigError> {
-    match key {
-        "ssid" => {
-            let value = strip_comment(value);
-            *ssid = Some(String::try_from(value).map_err(|_| ConfigError::ValueTooLong)?);
+/// The values read so far, before the file is known to be complete.
+struct Fields {
+    ssid: Option<String<MAX_SSID>>,
+    password: String<MAX_PASSWORD>,
+    server: Option<String<MAX_SERVER>>,
+    ears_skip: bool,
+    update_url: Option<String<MAX_UPDATE_URL>>,
+    setup_password: Option<String<MAX_PASSWORD>>,
+}
+
+impl Default for Fields {
+    fn default() -> Self {
+        Self {
+            ssid: None,
+            password: String::new(),
+            server: None,
+            ears_skip: true,
+            update_url: None,
+            setup_password: None,
         }
-        // No comment stripping: see the module docs.
-        "password" => {
-            *password = String::try_from(value).map_err(|_| ConfigError::ValueTooLong)?;
-        }
-        "server" => {
-            let value = strip_comment(value);
-            if !is_host_port(value) {
-                return Err(ConfigError::MalformedValue);
-            }
-            *server = Some(String::try_from(value).map_err(|_| ConfigError::ValueTooLong)?);
-        }
-        "ears_skip" => {
-            *ears_skip = parse_bool(strip_comment(value))?;
-        }
-        // No comment stripping, like `password`.
-        "setup_password" => {
-            if !WPA2_PASSPHRASE.contains(&value.len()) {
-                return Err(ConfigError::MalformedValue);
-            }
-            *setup_password = Some(String::try_from(value).map_err(|_| ConfigError::ValueTooLong)?);
-        }
-        "update_url" => {
-            let value = strip_comment(value);
-            if value.is_empty() {
-                return Err(ConfigError::EmptyUpdateUrl);
-            }
-            *update_url = Some(String::try_from(value).map_err(|_| ConfigError::ValueTooLong)?);
-        }
-        _ => {}
     }
-    Ok(())
+}
+
+impl Fields {
+    /// Applies one `key=value` line.
+    ///
+    /// Unknown keys are ignored, so a newer config file works with older
+    /// firmware.
+    fn apply(&mut self, key: &str, value: &str) -> Result<(), ConfigError> {
+        match key {
+            "ssid" => {
+                let value = strip_comment(value);
+                self.ssid = Some(String::try_from(value).map_err(|_| ConfigError::ValueTooLong)?);
+            }
+            // No comment stripping: see the module docs.
+            "password" => {
+                self.password = String::try_from(value).map_err(|_| ConfigError::ValueTooLong)?;
+            }
+            "server" => {
+                let value = strip_comment(value);
+                if !is_host_port(value) {
+                    return Err(ConfigError::MalformedValue);
+                }
+                self.server = Some(String::try_from(value).map_err(|_| ConfigError::ValueTooLong)?);
+            }
+            "ears_skip" => {
+                self.ears_skip = parse_bool(strip_comment(value))?;
+            }
+            // No comment stripping, like `password`.
+            "setup_password" => {
+                if !WPA2_PASSPHRASE.contains(&value.len()) {
+                    return Err(ConfigError::MalformedValue);
+                }
+                self.setup_password =
+                    Some(String::try_from(value).map_err(|_| ConfigError::ValueTooLong)?);
+            }
+            "update_url" => {
+                let value = strip_comment(value);
+                if value.is_empty() {
+                    return Err(ConfigError::EmptyUpdateUrl);
+                }
+                self.update_url =
+                    Some(String::try_from(value).map_err(|_| ConfigError::ValueTooLong)?);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The configuration, once every line is read.
+    ///
+    /// An empty key counts as missing. An empty password is allowed, for open
+    /// networks.
+    fn finish(self) -> Result<Config, ConfigError> {
+        Ok(Config {
+            ssid: self
+                .ssid
+                .filter(|s| !s.is_empty())
+                .ok_or(ConfigError::MissingSsid)?,
+            password: self.password,
+            server: self
+                .server
+                .filter(|s| !s.is_empty())
+                .ok_or(ConfigError::MissingServer)?,
+            ears_skip: self.ears_skip,
+            update_url: self.update_url,
+            setup_password: self.setup_password,
+        })
+    }
 }
 
 #[cfg(test)]
