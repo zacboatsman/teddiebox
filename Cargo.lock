@@ -1151,6 +1151,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-webpki",
+ "teddiebox-cloud",
  "x509-parser",
 ]
 

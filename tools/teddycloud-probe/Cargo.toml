@@ -17,3 +17,4 @@ pollster = "1.0"
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring", "crypto"] }
+teddiebox-cloud = { path = "../../crates/teddiebox-cloud" }
