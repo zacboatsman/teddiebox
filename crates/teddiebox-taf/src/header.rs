@@ -50,6 +50,37 @@ impl TonieHeader {
 
 /// Decodes one protobuf field into `header`, or skips it by wire type if the
 /// field is unknown — a newer TAF with an extra field still reads.
+/// Bytes of a file's start that hold its audio id: the length word, the
+/// hash, the data length and the id, which stock's writer puts first.
+pub const AUDIO_ID_PREFIX: usize = 64;
+
+/// The audio id from the start of a file, without reading the whole header,
+/// or `None` if `start` does not reach it.
+///
+/// teddyCloud compares it with its own copy's to tell whether a story on the
+/// box is out of date.
+pub fn audio_id(start: &[u8]) -> Option<u32> {
+    let proto_len = u32::from_be_bytes(start.get(..4)?.try_into().ok()?) as usize;
+    let body = start.get(4..)?;
+    let body = &body[..proto_len.min(body.len())];
+    let mut pos = 0;
+    while pos < body.len() {
+        let key = read_varint(body, &mut pos)?;
+        match (key >> 3, key & 0x07) {
+            (3, 0) => return u32::try_from(read_varint(body, &mut pos)?).ok(),
+            (_, 0) => {
+                read_varint(body, &mut pos)?;
+            }
+            (_, 2) => {
+                let len = usize::try_from(read_varint(body, &mut pos)?).ok()?;
+                pos = pos.checked_add(len)?;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn apply_field(
     header: &mut TonieHeader,
     field: u64,
@@ -133,6 +164,33 @@ fn apply_field(
 mod tests {
     use super::*;
     use crate::test_pages::header_page;
+
+    /// A real header's first bytes: the hash, the data length, then the id.
+    #[test]
+    fn the_audio_id_is_read_from_the_start_of_a_file() {
+        // Given: field 1 (hash, 20 bytes), field 2 = 8192, field 3 = 0x5F1C_7D42
+        let mut start = [0xAB; 35];
+        start[..6].copy_from_slice(&[0, 0, 0x0F, 0xFC, 0x0A, 20]);
+        start[26..].copy_from_slice(&[0x10, 0x80, 0x40, 0x18, 0xC2, 0xFA, 0xF1, 0xF8, 0x05]);
+
+        // When
+        let id = audio_id(&start);
+
+        // Then
+        assert_eq!(id, Some(0x5F1C_7D42));
+    }
+
+    #[test]
+    fn a_start_that_stops_before_the_id_has_none() {
+        // Given: the hash is cut short
+        let start = [0, 0, 0x0F, 0xFC, 0x0A, 20, 0xAB, 0xAB];
+
+        // When
+        let id = audio_id(&start);
+
+        // Then
+        assert_eq!(id, None);
+    }
 
     #[test]
     fn parses_audio_id_and_data_length() {
