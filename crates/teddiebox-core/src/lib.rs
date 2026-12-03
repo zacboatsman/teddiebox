@@ -36,6 +36,7 @@ pub use volume::{db_for, VolumeLimit, VolumeModel, START as START_VOLUME};
 pub use heapless;
 
 use heapless::Vec;
+use teddiebox_config::{Config, TapForward};
 
 /// Upper bound on the actions one event may produce.
 pub const MAX_ACTIONS: usize = 8;
@@ -201,6 +202,38 @@ pub struct Core {
     /// When playback last jumped: a story started, or a skip. A skip back
     /// counts from it; see [`SKIP_BACK_WINDOW_S`].
     last_jump: Option<Millis>,
+    /// What slaps do. See [`Core::note_tilt_and_tap`].
+    tilt_and_tap: TiltAndTap,
+}
+
+/// What slaps do: stock's "Tilt and tap" settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TiltAndTap {
+    /// Whether slaps skip chapters at all.
+    pub enabled: bool,
+    /// The side whose slap skips forward; the other skips back.
+    pub forward: Side,
+}
+
+impl TiltAndTap {
+    /// Stock firmware's defaults: on, and left skips forward,
+    /// as Tonies' own instructions say.
+    pub const STOCK: Self = Self {
+        enabled: true,
+        forward: Side::Left,
+    };
+
+    /// What the card says, and stock's default for what it does not.
+    pub fn from_card(config: &Config) -> Self {
+        Self {
+            enabled: config.tilt_and_tap.unwrap_or(Self::STOCK.enabled),
+            forward: match config.tap_forward {
+                Some(TapForward::Left) => Side::Left,
+                Some(TapForward::Right) => Side::Right,
+                None => Self::STOCK.forward,
+            },
+        }
+    }
 }
 
 /// A skip back up to this many whole seconds after the last jump goes to the
@@ -227,6 +260,7 @@ impl Core {
             asked_to_park: false,
             externally_in_use: false,
             last_jump: None,
+            tilt_and_tap: TiltAndTap::STOCK,
         }
     }
 
@@ -290,6 +324,11 @@ impl Core {
     /// box.
     pub fn note_ears_skip(&mut self, skips: bool) {
         self.ears_skip = skips;
+    }
+
+    /// Sets what slaps do (settings on the card).
+    pub fn note_tilt_and_tap(&mut self, settings: TiltAndTap) {
+        self.tilt_and_tap = settings;
     }
 
     /// Whether the box is busy with anything.
@@ -419,13 +458,7 @@ impl Core {
 
             Event::PlaybackEnded => extend(actions, self.playback.on_playback_ended()),
 
-            Event::Slap(side, _) => {
-                // Left goes forward, as on a stock box.
-                let _ = actions.push(match side {
-                    Side::Left => Action::NextTrack,
-                    Side::Right => self.skip_back(at),
-                });
-            }
+            Event::Slap(side, _) => return self.handle_slap(side, at, actions),
 
             // Change the output and its volume, nothing else. The story keeps
             // playing, so a child who pulls the plug does not lose their
@@ -457,6 +490,19 @@ impl Core {
         let _ = actions.push(match ear {
             Ear::Larger => Action::NextTrack,
             Ear::Smaller => self.skip_back(at),
+        });
+        true
+    }
+
+    /// Returns `false` if slaps are off: nothing changed.
+    fn handle_slap(&mut self, side: Side, at: Millis, actions: &mut Actions) -> bool {
+        if !self.tilt_and_tap.enabled {
+            return false;
+        }
+        let _ = actions.push(if side == self.tilt_and_tap.forward {
+            Action::NextTrack
+        } else {
+            self.skip_back(at)
         });
         true
     }
@@ -1384,6 +1430,72 @@ mod tests {
 
         // Then
         assert!(contains(&actions, Action::NextTrack));
+    }
+
+    #[test]
+    fn slaps_do_nothing_with_tilt_and_tap_off() {
+        // Given
+        let mut c = core();
+        c.note_tilt_and_tap(TiltAndTap {
+            enabled: false,
+            ..TiltAndTap::STOCK
+        });
+
+        // When
+        let actions = c.handle(Event::Slap(Side::Left, 0), &Index);
+
+        // Then
+        assert!(actions.is_empty(), "{actions:?}");
+    }
+
+    #[test]
+    fn slaps_can_skip_forward_on_the_right_instead() {
+        // Given
+        let mut c = core();
+        c.note_tilt_and_tap(TiltAndTap {
+            forward: Side::Right,
+            ..TiltAndTap::STOCK
+        });
+
+        // When
+        let right = c.handle(Event::Slap(Side::Right, 0), &Index);
+        let left = c.handle(Event::Slap(Side::Left, 60_000), &Index);
+
+        // Then
+        assert!(contains(&right, Action::NextTrack), "{right:?}");
+        assert!(contains(&left, Action::RestartChapter), "{left:?}");
+    }
+
+    #[test]
+    fn the_card_sets_what_slaps_do() {
+        // Given
+        let card =
+            Config::parse("ssid = A\nserver = s:1\ntilt_and_tap = no\ntap_forward = right\n")
+                .unwrap();
+
+        // When
+        let slaps = TiltAndTap::from_card(&card);
+
+        // Then
+        assert_eq!(
+            slaps,
+            TiltAndTap {
+                enabled: false,
+                forward: Side::Right
+            }
+        );
+    }
+
+    #[test]
+    fn slaps_follow_stock_where_the_card_says_nothing() {
+        // Given
+        let card = Config::parse("ssid = A\nserver = s:1\n").unwrap();
+
+        // When
+        let slaps = TiltAndTap::from_card(&card);
+
+        // Then
+        assert_eq!(slaps, TiltAndTap::STOCK);
     }
 
     #[test]

@@ -81,6 +81,18 @@ pub struct Config {
     /// How bright the light settles while the box is idle or playing. `None`
     /// when the card sets none.
     pub led_brightness: Option<LedBrightness>,
+    /// Whether slaps skip chapters: stock's "Tilt and tap". `None` when the
+    /// card sets none.
+    pub tilt_and_tap: Option<bool>,
+    /// Which side's slap skips forward. `None` when the card sets none.
+    pub tap_forward: Option<TapForward>,
+}
+
+/// The side of the box whose slap skips forward; the other skips back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapForward {
+    Left,
+    Right,
 }
 
 /// How bright the light settles while the box is idle or playing: stock's
@@ -270,6 +282,8 @@ impl Settings {
                 speaker_volume_limit: None,
                 headphone_volume_limit: None,
                 led_brightness: None,
+                tilt_and_tap: None,
+                tap_forward: None,
             },
             overridden: Overridden {
                 ssid: false,
@@ -344,7 +358,7 @@ fn strip_comment(value: &str) -> &str {
     value
 }
 
-/// Reads the one boolean this file has.
+/// Reads a yes-or-no value.
 ///
 /// Accepts `yes`/`no`, `true`/`false` (any case) and `1`/`0`. Anything else is
 /// an error, not a default: the line did not say what was meant.
@@ -431,6 +445,8 @@ impl Overridden {
             speaker_volume_limit: card.speaker_volume_limit,
             headphone_volume_limit: card.headphone_volume_limit,
             led_brightness: card.led_brightness,
+            tilt_and_tap: card.tilt_and_tap,
+            tap_forward: card.tap_forward,
         }
     }
 }
@@ -478,6 +494,8 @@ struct Fields {
     speaker_volume_limit: Option<u8>,
     headphone_volume_limit: Option<u8>,
     led_brightness: Option<LedBrightness>,
+    tilt_and_tap: Option<bool>,
+    tap_forward: Option<TapForward>,
 }
 
 impl Default for Fields {
@@ -492,6 +510,8 @@ impl Default for Fields {
             speaker_volume_limit: None,
             headphone_volume_limit: None,
             led_brightness: None,
+            tilt_and_tap: None,
+            tap_forward: None,
         }
     }
 }
@@ -551,6 +571,16 @@ impl Fields {
                     _ => return Err(ConfigError::MalformedValue),
                 });
             }
+            "tilt_and_tap" => {
+                self.tilt_and_tap = Some(parse_bool(strip_comment(value))?);
+            }
+            "tap_forward" => {
+                self.tap_forward = Some(match strip_comment(value) {
+                    "left" => TapForward::Left,
+                    "right" => TapForward::Right,
+                    _ => return Err(ConfigError::MalformedValue),
+                });
+            }
             _ => {}
         }
         Ok(())
@@ -577,6 +607,8 @@ impl Fields {
             speaker_volume_limit: self.speaker_volume_limit,
             headphone_volume_limit: self.headphone_volume_limit,
             led_brightness: self.led_brightness,
+            tilt_and_tap: self.tilt_and_tap,
+            tap_forward: self.tap_forward,
         })
     }
 }
@@ -1277,6 +1309,45 @@ mod tests {
     fn an_unknown_led_brightness_is_refused() {
         // Given
         let text = "ssid = A\nserver = s:1\nled_brightness = bright\n";
+
+        // When
+        let parsed = Config::parse(text);
+
+        // Then
+        assert_eq!(parsed.err(), Some(ConfigError::MalformedValue));
+    }
+
+    #[test]
+    fn the_slap_settings_are_read_when_the_card_sets_them() {
+        // Given
+        let text = "ssid = A\nserver = s:1\ntilt_and_tap = no\ntap_forward = right\n";
+
+        // When
+        let c = Config::parse(text).unwrap();
+
+        // Then
+        assert_eq!(
+            (c.tilt_and_tap, c.tap_forward),
+            (Some(false), Some(TapForward::Right))
+        );
+    }
+
+    #[test]
+    fn a_card_without_slap_settings_sets_none() {
+        // Given
+        let text = "ssid = A\nserver = s:1\n";
+
+        // When
+        let c = Config::parse(text).unwrap();
+
+        // Then
+        assert_eq!((c.tilt_and_tap, c.tap_forward), (None, None));
+    }
+
+    #[test]
+    fn a_tap_forward_other_than_left_or_right_is_refused() {
+        // Given
+        let text = "ssid = A\nserver = s:1\ntap_forward = both\n";
 
         // When
         let parsed = Config::parse(text);
