@@ -2,6 +2,7 @@
 
 pub mod battery;
 pub mod checksum;
+pub mod crash;
 pub mod cue;
 pub mod cushion;
 pub mod i2c;
@@ -17,6 +18,7 @@ pub mod power;
 pub mod scan;
 pub mod setup_request;
 pub mod sounds;
+pub mod supervisor;
 pub mod tone;
 mod types;
 mod volume;

@@ -126,6 +126,10 @@ const CACHE_DIR: &str = "CACHE";
 /// `assets` flash partition. Already an 8.3 name.
 const CERT_DIR: &str = "CERT";
 
+/// What the last crash left; see `crate::crash`. An 8.3 name, so a laptop
+/// opens it as text.
+const CRASH_REPORT: &str = "CRASH.TXT";
+
 /// Why a certificate could not be read off the card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CertificateError {
@@ -686,6 +690,26 @@ impl Mounted {
                 self.volumes
                     .flush_file(file)
                     .map_err(|_| "the config file would not flush")
+            });
+        self.close_file(file);
+        outcome
+    }
+
+    /// Replaces the crash report, `CRASH.TXT` in the card's root, with
+    /// `text`. Only the last crash is kept.
+    pub fn write_crash_report(&self, text: &[u8]) -> Result<(), &'static str> {
+        let file = self
+            .volumes
+            .open_file_in_dir(self.root, CRASH_REPORT, Mode::ReadWriteCreateOrTruncate)
+            .map_err(|_| "the crash report would not open for writing")?;
+        let outcome = self
+            .volumes
+            .write(file, text)
+            .map_err(|_| "the crash report would not write")
+            .and_then(|()| {
+                self.volumes
+                    .flush_file(file)
+                    .map_err(|_| "the crash report would not flush")
             });
         self.close_file(file);
         outcome

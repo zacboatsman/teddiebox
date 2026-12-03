@@ -26,9 +26,10 @@ use teddiebox_console::MAX_MEMORY_BLOCKS;
 use teddiebox_core::plate::{
     Departure, PlatePoll, PlateReader, Seen, TagEvent, ARRIVALS_TO_AGREE, MISSES_TO_LEAVE,
 };
+use teddiebox_core::supervisor::Task;
 use trf7962a::{Trf7962a, INIT_SEQUENCE};
 
-use crate::{park_task, PARKED, REQUEST_NONE};
+use crate::{park_task, watchdog, PARKED, REQUEST_NONE};
 
 /// The reader takes up to 2 Mbit/s (SLOS757C §5.12). Half that is plenty for
 /// register access and a twelve-byte FIFO.
@@ -848,6 +849,7 @@ pub(crate) async fn nfc_reader(
         if PARKED.load(Ordering::Relaxed) {
             park_task().await;
         }
+        watchdog::beat(Task::Nfc);
 
         let request = NFC_REQUEST.swap(REQUEST_NONE, Ordering::Relaxed);
         if request != REQUEST_NONE {
