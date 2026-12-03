@@ -36,16 +36,39 @@ pub const CTRL_REG1_400HZ_XYZ: u8 = 0x77;
 /// Full-scale selection and more. `FS[1:0]` are bits 5:4.
 pub const CTRL_REG4: u8 = 0x23;
 
-/// `FS[1:0] = 10`, +/-8 g.
+/// Interrupt routing to the INT1 pin.
+pub const CTRL_REG3: u8 = 0x22;
+/// `CTRL_REG3`: the click interrupt on INT1.
+pub const CTRL_REG3_I1_CLICK: u8 = 0x80;
+
+/// FIFO enable and interrupt latching.
+pub const CTRL_REG5: u8 = 0x24;
+/// `CTRL_REG5`: FIFO enabled (D6), INT1 latched until read (D3).
+pub const CTRL_REG5_FIFO_LIR_INT1: u8 = 0x48;
+
+/// FIFO mode.
+pub const FIFO_CTRL: u8 = 0x2E;
+/// `FIFO_CTRL`: stream mode, keeping the latest 32 samples.
+pub const FIFO_CTRL_STREAM: u8 = 0x80;
+
+/// FIFO status: overrun and the number of samples waiting.
+pub const FIFO_SRC: u8 = 0x2F;
+/// `FIFO_SRC`: the FIFO is full, holding [`crate::FIFO_DEPTH`] samples.
+pub const FIFO_SRC_OVRN: u8 = 0x40;
+/// `FIFO_SRC`: the number of samples waiting, when not full.
+pub const FIFO_SRC_FSS: u8 = 0x1F;
+
+/// Block data update (D7), +/-8 g (`FS[1:0] = 10`) and high resolution (D3),
+/// stock firmware's setting.
 ///
-/// Not the +/-2 g default. At +/-2 g a slap saturates at about 2000 mg, while
+/// +/-8 g, not the +/-2 g default. At +/-2 g a slap saturates at about 2000 mg, while
 /// normal handling (placing a figure, putting the box down) reaches 1500 mg,
 /// so no threshold separates them. At +/-8 g a slap shows its real size and
 /// is well above handling.
 ///
 /// The cost is resolution: one `CLICK_THS` step is 62 mg here, against 16 mg
 /// at +/-2 g.
-pub const CTRL_REG4_FS_8G: u8 = 0x20;
+pub const CTRL_REG4_BDU_8G_HR: u8 = 0xA8;
 
 /// SA0 tied low. Shared with the TLV320DAC3100, which has no other address.
 pub const ADDRESS_SA0_LOW: u8 = 0x18;
@@ -63,15 +86,6 @@ pub const CLICK_SRC_Z: u8 = 0x04;
 pub const CLICK_SRC_Y: u8 = 0x02;
 pub const CLICK_SRC_X: u8 = 0x01;
 
-/// High-pass filter configuration.
-pub const CTRL_REG2: u8 = 0x21;
-/// `CTRL_REG2`: high-pass filter enabled for the CLICK function.
-pub const CTRL_REG2_HPCLICK: u8 = 0x04;
-
-/// High-pass filter reference. Reading it resets the filter (Table 34,
-/// `HPM[1:0] = 00`: "Normal mode, reset by reading REFERENCE").
-pub const REFERENCE: u8 = 0x26;
-
 /// Click interrupt enables, per axis.
 pub const CLICK_CFG: u8 = 0x38;
 pub const CLICK_CFG_ZS: u8 = 0x10;
@@ -87,6 +101,9 @@ pub const CLICK_THS_MAX: u8 = 0x7F;
 
 /// How long the acceleration may stay over the threshold and still be a click.
 pub const TIME_LIMIT: u8 = 0x3B;
+/// How long after a click the part waits before it looks for another.
+pub const TIME_LATENCY: u8 = 0x3C;
+
 /// `TIME_LIMIT` is also seven bits. A separate constant, because the two
 /// fields only happen to have the same limit.
 pub const TIME_LIMIT_MAX: u8 = 0x7F;

@@ -95,10 +95,10 @@ impl SlapArm {
 
     fn config(&self) -> ClickConfig {
         ClickConfig {
-            // Y only; see `SLAP_AXES` and `board::side_for_click`.
             axes: SLAP_AXES,
             threshold: self.threshold,
             time_limit: self.limit,
+            latency: SLAP_LATENCY,
         }
     }
 
@@ -225,12 +225,9 @@ fn handle_click(
 
 /// `CLICK_THS`, settable from the console without a reflash.
 ///
-/// One step is 62 mg at the +/-8 g range `init` selects, so 40 is about
-/// 2.5 g. At 40, eight slaps (four on each side) were all caught with the
-/// right direction, but about one knock from handling per session also counts
-/// as a slap. At 48, handling was ignored, but one slap was missed and another
-/// read as the wrong side. 40 was chosen so the gesture works reliably.
-pub(crate) static SLAP_THRESHOLD: AtomicU8 = AtomicU8::new(40);
+/// Stock firmware's threshold: 100 steps of 62 mg at the +/-8 g range
+/// `init` selects, 6.25 g. Handling the box stays below it.
+pub(crate) static SLAP_THRESHOLD: AtomicU8 = AtomicU8::new(100);
 /// How many polls to ignore clicks for after a slap, at
 /// [`crate::i2c_bus::ACCEL_POLL_MS`] each:
 /// two is 400 ms.
@@ -244,13 +241,16 @@ pub(crate) static SLAP_THRESHOLD: AtomicU8 = AtomicU8::new(40);
 /// skipped. Leaving it unread would keep a stale click for the next slap.
 const SLAP_REFRACTORY_POLLS: u8 = 2;
 
-/// Which axes the click detection watches: Y only. Upright, gravity is on X,
-/// so X is vertical and a side slap does not show on it; leaving X off also
-/// stops setting the box down from counting as a slap.
+/// Which axes the click detection watches: Y and Z, as on stock. Upright,
+/// gravity is on X, so X is vertical and a side slap does not show on it;
+/// leaving X off also stops setting the box down from counting as a slap.
 const SLAP_AXES: ClickAxes = ClickAxes {
     x: false,
     y: true,
-    z: false,
+    z: true,
 };
-/// `TIME_LIMIT`, in sample periods: 4 is 10 ms at the 400 Hz `init` sets.
-pub(crate) static SLAP_TIME_LIMIT: AtomicU8 = AtomicU8::new(4);
+/// `TIME_LIMIT`, in sample periods, settable from the console: stock's 80,
+/// 200 ms at the 400 Hz `init` sets.
+pub(crate) static SLAP_TIME_LIMIT: AtomicU8 = AtomicU8::new(80);
+/// `TIME_LATENCY`, in sample periods: stock's 255, about 640 ms.
+const SLAP_LATENCY: u8 = 255;
