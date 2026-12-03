@@ -1413,7 +1413,7 @@ mod settle_fetch_outcome_tests {
         // Given
         let outcomes = [
             Outcome::Completed,
-            Outcome::Failed(Unavailable::Unreachable),
+            Outcome::Failed(Unavailable::ServerUnreachable),
             Outcome::Failed(Unavailable::NoContent),
             Outcome::Failed(Unavailable::Refused),
         ];
@@ -1435,8 +1435,11 @@ mod settle_fetch_outcome_tests {
                     Settlement::ForTheFigure(Event::ContentReady(A))
                 ),
                 (
-                    Outcome::Failed(Unavailable::Unreachable),
-                    Settlement::ForTheFigure(Event::ContentMissing(A, Unavailable::Unreachable))
+                    Outcome::Failed(Unavailable::ServerUnreachable),
+                    Settlement::ForTheFigure(Event::ContentMissing(
+                        A,
+                        Unavailable::ServerUnreachable
+                    ))
                 ),
                 (
                     Outcome::Failed(Unavailable::NoContent),

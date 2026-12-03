@@ -153,13 +153,9 @@ impl LedState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Prompt {
     Startup,
-    NoContent,
-    NoNetwork,
-    /// The access point refused the passphrase on the card.
-    ///
-    /// Separate from [`Prompt::NoNetwork`] because the fix is different: this
-    /// one means check the card, that one means check the router.
-    WrongPassword,
+    /// Why the figure's story is missing, each reason with its own message,
+    /// because each has a different fix.
+    Unavailable(crate::Unavailable),
     BatteryLow,
     /// The battery is nearly gone and the box is about to stop.
     ///

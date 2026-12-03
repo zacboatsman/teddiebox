@@ -483,6 +483,15 @@ pub fn refused_credentials(error: &ConnectionError) -> bool {
     )
 }
 
+/// Whether an association failed because the network is not there, which
+/// the box tells apart from other failures as stock firmware does.
+pub fn network_absent(error: &ConnectionError) -> bool {
+    matches!(
+        error,
+        ConnectionError::Failed(info) if info.reason == DisconnectReason::NoAccessPointFound
+    )
+}
+
 /// Takes the radio down.
 ///
 /// Dropping does the work: the interface is released, and the controller's

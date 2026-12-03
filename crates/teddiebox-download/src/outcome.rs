@@ -4,24 +4,35 @@
 //! where the reducer decides what to do about it. Neither can call the other,
 //! so the result waits here, labelled with the figure it belongs to.
 
-/// Why a figure's story could not be produced.
-///
-/// Split by what the user can do about it: a network problem they can check,
-/// or a figure the server has no story for, which they cannot fix.
+/// Why a figure's story could not be produced, as finely as stock firmware
+/// tells it, so the box can say which of its spoken messages fits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unavailable {
-    /// Association, DHCP, TLS, the socket, a timeout, or a server that
-    /// answered with a fault of its own.
-    Unreachable,
-    /// The access point was there and turned the box away: the passphrase on
-    /// the card is not the one it wants.
+    /// No network to join: none is set, or the one set is not there.
+    NoNetwork,
+    /// The access point turned the box away: the passphrase on the card is
+    /// not the one it wants.
     ///
     /// Use this only when sure. Anything uncertain belongs in
-    /// [`Unavailable::Unreachable`]: telling somebody their passphrase is
+    /// [`Unavailable::JoinFailed`]: telling somebody their passphrase is
     /// wrong when the router was just off makes them retype a correct one.
     Refused,
+    /// Joining the network failed for another reason.
+    JoinFailed,
+    /// The box joined, but the network gave it no address.
+    NoAddress,
+    /// The box had an address, but could not reach the server: its name did
+    /// not resolve, or the connection was not made.
+    ServerUnreachable,
+    /// The server was reached, but the secure connection to it failed.
+    SecureConnection,
+    /// The server answered with a fault of its own.
+    ServerError,
     /// The server was reached and has nothing for this figure.
     NoContent,
+    /// The download stopped before the story was whole, or the card would
+    /// not take it.
+    Interrupted,
 }
 
 /// How a download ended, only as detailed as the reducer needs.
@@ -96,7 +107,7 @@ mod tests {
     fn a_report_replaces_an_unread_one() {
         // Given
         let mut outcomes = Outcomes::new();
-        outcomes.report(Outcome::Failed(Unavailable::Unreachable), FIGURE);
+        outcomes.report(Outcome::Failed(Unavailable::Interrupted), FIGURE);
 
         // When
         outcomes.report(Outcome::Failed(Unavailable::Refused), FIGURE);
@@ -115,7 +126,7 @@ mod tests {
         outcomes.report(Outcome::Failed(Unavailable::NoContent), FIGURE);
 
         // When
-        let recorded = outcomes.report_if_silent(Outcome::Failed(Unavailable::Unreachable), FIGURE);
+        let recorded = outcomes.report_if_silent(Outcome::Failed(Unavailable::Interrupted), FIGURE);
 
         // Then
         assert!(!recorded);
@@ -131,13 +142,13 @@ mod tests {
         let mut outcomes = Outcomes::new();
 
         // When
-        let recorded = outcomes.report_if_silent(Outcome::Failed(Unavailable::Unreachable), FIGURE);
+        let recorded = outcomes.report_if_silent(Outcome::Failed(Unavailable::Interrupted), FIGURE);
 
         // Then
         assert!(recorded);
         assert_eq!(
             outcomes.take(),
-            Some((Outcome::Failed(Unavailable::Unreachable), FIGURE))
+            Some((Outcome::Failed(Unavailable::Interrupted), FIGURE))
         );
     }
 
@@ -163,13 +174,13 @@ mod tests {
         outcomes.report(Outcome::Failed(Unavailable::NoContent), OTHER);
 
         // When
-        let recorded = outcomes.report_if_silent(Outcome::Failed(Unavailable::Unreachable), FIGURE);
+        let recorded = outcomes.report_if_silent(Outcome::Failed(Unavailable::Interrupted), FIGURE);
 
         // Then
         assert!(recorded);
         assert_eq!(
             outcomes.take(),
-            Some((Outcome::Failed(Unavailable::Unreachable), FIGURE))
+            Some((Outcome::Failed(Unavailable::Interrupted), FIGURE))
         );
     }
 }
