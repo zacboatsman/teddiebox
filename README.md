@@ -205,6 +205,7 @@ Options:
 | `led_brightness` | `on` | how bright the light settles while idle or playing: `on`, `dimmed` or `off` |
 | `tilt_and_tap` | `yes` | slapping the box skips chapters and leaning it seeks. `yes`/`no`, as for `ears_skip` |
 | `tap_forward` | `left` | which side's slap skips forward: `left` or `right` |
+| `language` | `de` | which of the card's system sounds the box speaks: `de`, `en-gb`, `en-us` or `fr` |
 
 A file without `ssid` or `server` is rejected.
 

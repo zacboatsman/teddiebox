@@ -66,7 +66,7 @@ use teddiebox_core::place::PendingPlace;
 use teddiebox_core::plate::{Placed, Settlement};
 use teddiebox_core::position::{self, MAX_POSITION};
 use teddiebox_core::power;
-use teddiebox_core::sounds::{Language, Sound};
+use teddiebox_core::sounds::{content_directory, Language, Sound};
 use teddiebox_core::supervisor::Task;
 use teddiebox_core::tone;
 
@@ -184,6 +184,10 @@ const REQUEST_CONTENT: u8 = 5;
 const REQUEST_PCM: u8 = 6;
 const REQUEST_CACHE: u8 = 7;
 const REQUEST_CRC: u8 = 8;
+/// A system sound, `CONTENT_FILE`, in the box's language. The media task
+/// finds the language's directory once the card, and with it `language`, is
+/// read: the first sound is what mounts the card.
+const REQUEST_SOUND: u8 = 9;
 
 /// Set when the console asks the radio for a scan.
 ///
@@ -809,6 +813,11 @@ fn set_ears_skip(value: bool) {
     critical_section::with(|cs| SETTINGS.borrow_ref_mut(cs).set_ears_skip(value));
 }
 
+/// Which system sounds the box speaks, as the card last said.
+fn language() -> Language {
+    critical_section::with(|cs| SETTINGS.borrow_ref(cs).config().language).unwrap_or_default()
+}
+
 /// How bright the LED settles, as the card last said.
 fn led_brightness() -> LedBrightness {
     critical_section::with(|cs| SETTINGS.borrow_ref(cs).config().led_brightness).unwrap_or_default()
@@ -866,19 +875,6 @@ static PENDING_PLACE: CsMutex<RefCell<PendingPlace>> =
 /// by the media task when it opens the file, so a story started later from
 /// the console does not start at the figure's position.
 static PLAY_FROM: CsMutex<RefCell<Position>> = CsMutex::new(RefCell::new(Position::Start));
-
-/// The language this box speaks, from `TEDDIEBOX_LANGUAGE` in `.envrc.local`.
-///
-/// Chosen at build time rather than read from the card, which holds all four
-/// languages anyway. Unset means German; an unknown value fails the build,
-/// because nobody would notice a box quietly using the wrong language.
-const LANGUAGE: Language = match option_env!("TEDDIEBOX_LANGUAGE") {
-    Some(name) => match Language::from_name(name) {
-        Some(language) => language,
-        None => panic!("TEDDIEBOX_LANGUAGE must be one of: de, en-gb, en-us, fr"),
-    },
-    None => Language::German,
-};
 
 /// A restart the reducer asked for, carried out by the console loop, which
 /// owns the rails: [`RESTART_PLAIN`] or [`RESTART_INTO_SETUP`].
@@ -1945,6 +1941,7 @@ async fn mount_card_if_needed(
             | REQUEST_TAF
             | REQUEST_CONTENT
             | REQUEST_CACHE
+            | REQUEST_SOUND
             | REQUEST_PCM
             | REQUEST_CRC
     ) || card.is_some()
@@ -2163,7 +2160,15 @@ async fn media(
             REQUEST_PCM => dump_pcm_if_mounted(card.as_ref()).await,
             REQUEST_CRC => checksum_audio_if_mounted(card.as_ref()).await,
 
-            REQUEST_WAV | REQUEST_TAF | REQUEST_CONTENT | REQUEST_CACHE => {
+            REQUEST_WAV | REQUEST_TAF | REQUEST_CONTENT | REQUEST_CACHE | REQUEST_SOUND => {
+                let request = if request == REQUEST_SOUND {
+                    let directory = content_directory(language());
+                    CONTENT_DIRECTORY.store(directory, Ordering::Relaxed);
+                    ANNOUNCING_DIRECTORY.store(directory, Ordering::Relaxed);
+                    REQUEST_CONTENT
+                } else {
+                    request
+                };
                 play_story(
                     card.as_ref(),
                     request,
@@ -3036,15 +3041,14 @@ fn start_pending_sound(board: &mut BoardPins<'_>, gates: &mut Gates) {
     }
     board.apply(gates.power(Rail::Storage, true));
     codec::request_output(codec::OUTPUT_UP);
-    CONTENT_DIRECTORY.store(LANGUAGE.content_directory(), Ordering::Relaxed);
     CONTENT_FILE.store(pending, Ordering::Relaxed);
     // Set here rather than by the media task, so there is no moment when
     // the announcement is queued but not marked. The file is recorded so
-    // only its own playback clears the flag.
-    ANNOUNCING_DIRECTORY.store(LANGUAGE.content_directory(), Ordering::Relaxed);
+    // only its own playback clears the flag; the media task records the
+    // directory.
     ANNOUNCING_FILE.store(pending, Ordering::Relaxed);
     ANNOUNCING.store(true, Ordering::Relaxed);
-    REQUEST.store(REQUEST_CONTENT, Ordering::Relaxed);
+    REQUEST.store(REQUEST_SOUND, Ordering::Relaxed);
 }
 
 /// The box said it is turning off. Saves the position, dims the lights, asks
