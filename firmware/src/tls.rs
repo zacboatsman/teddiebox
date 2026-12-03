@@ -27,7 +27,7 @@ use mbedtls_rs::{
 };
 use static_cell::StaticCell;
 use teddiebox_cloud::stream::{self, Begun, Body, Probed};
-use teddiebox_cloud::{CloudError, ContentRequest, ETag, Route};
+use teddiebox_cloud::{CloudError, ContentRequest, ETag};
 use teddiebox_core::checksum::Crc32;
 use teddiebox_download::Continue;
 
@@ -660,12 +660,6 @@ pub async fn length(
     uid.reverse();
     let request = ContentRequest {
         uid,
-        // Same route choice as `fetch`, so the probe asks about the same file.
-        route: if token.is_some() {
-            Route::V2
-        } else {
-            Route::V1
-        },
         etag: None,
         server,
         from: None,
@@ -775,14 +769,6 @@ pub async fn fetch(
     uid.reverse();
     let request = ContentRequest {
         uid,
-        // `/v1` sets `noPassword = TRUE` in teddyCloud, so it ignores the
-        // token and the upstream fetch would be refused. `/v2` uses the token.
-        // Without a token only `/v1` answers on our server (`/v2` hangs).
-        route: if token.is_some() {
-            Route::V2
-        } else {
-            Route::V1
-        },
         etag,
         server,
         from,

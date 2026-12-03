@@ -8,7 +8,7 @@ pub mod stream;
 
 pub use request::{
     build_content_request, build_length_probe, build_path_request, parse_etag, ContentRequest,
-    ETag, Route, MAX_ETAG,
+    ETag, MAX_ETAG,
 };
 pub use response::{parse_head, ContentRange, ResponseHead};
 pub use stream::{begin, begin_prepared, probe_length, Begun, Body, Probed};
