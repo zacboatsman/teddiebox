@@ -1,5 +1,6 @@
-//! The accelerometer: finding it, arming its click detection, turning clicks
-//! into slaps for the reducer, and telling it when the box leans.
+//! The accelerometer, whichever of the two the box carries: finding it,
+//! arming its slap detection, turning slaps into events for the reducer, and
+//! telling it when the box leans.
 
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU8, Ordering};
@@ -7,21 +8,24 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use embassy_time::{Duration, Instant, Timer};
 use embedded_hal_bus::i2c::RefCellDevice;
 use esp_hal::gpio::Input;
-use lis3dh::{clamped_threshold, regs as lis, ClickAxes, ClickConfig, Lis3dh, FIFO_DEPTH};
+use lis3dh::{clamped_threshold, regs as lis, ClickAxes, ClickConfig, Lis3dh};
+use mma8451::Mma8451;
 use teddiebox_board as board;
 use teddiebox_core::Event;
 
 use crate::i2c_bus::{Bus, Device};
 use crate::inputs;
 
-/// The accelerometer, with its click detector, the line it raises on a
-/// click, and the window that keeps a slap's rebound from counting as a
-/// second slap.
+/// Samples either part's FIFO holds when full.
+const FIFO_DEPTH: usize = lis3dh::FIFO_DEPTH;
+const _: () = assert!(mma8451::FIFO_DEPTH == FIFO_DEPTH);
+
+/// The accelerometer, the line it raises on a slap, and the window that keeps
+/// a slap's rebound from counting as a second slap.
 pub(crate) struct Motion<'a> {
-    accel: Lis3dh<Device<'a>>,
-    /// INT1, high from a click until `CLICK_SRC` is read.
+    accel: Accel<'a>,
+    /// INT1, high from a slap until it is read.
     irq: Input<'static>,
-    slap: SlapArm,
     /// When the last slap was sent; see [`SLAP_REFRACTORY`].
     last_slap: Option<Instant>,
     /// Passes since the tilt was last read; see [`TILT_EVERY`].
@@ -31,13 +35,46 @@ pub(crate) struct Motion<'a> {
     tilt_failed: bool,
 }
 
+/// The two parts stock firmware supports.
+enum Accel<'a> {
+    /// Keeps stock's thresholds.
+    Mma8451(Mma8451<Device<'a>>),
+    /// With its click detector, which the console can retune.
+    Lis3dh(Lis3dh<Device<'a>>, SlapArm),
+}
+
 impl<'a> Motion<'a> {
-    /// Finds and starts the accelerometer.
+    /// Finds and starts the accelerometer: the MMA8451 first, as stock
+    /// firmware probes it, then the LIS3DH.
     ///
-    /// Both addresses are tried, because 0x18 is shared with the audio codec,
-    /// which also answers there. `None` if no accelerometer answered or it
-    /// would not start.
+    /// Both LIS3DH addresses are tried, because 0x18 is shared with the audio
+    /// codec, which also answers there. `None` if no accelerometer answered
+    /// or it would not start.
     pub(crate) fn start(bus: &'a RefCell<Bus>, irq: Input<'static>) -> Option<Self> {
+        let accel = Self::start_mma8451(bus).or_else(|| Self::start_lis3dh(bus))?;
+        Some(Self {
+            accel,
+            irq,
+            last_slap: None,
+            since_tilt: 0,
+            tilt_failed: false,
+        })
+    }
+
+    fn start_mma8451(bus: &'a RefCell<Bus>) -> Option<Accel<'a>> {
+        let mut accel = Mma8451::new(RefCellDevice::new(bus));
+        if !matches!(accel.is_present(), Ok(true)) {
+            return None;
+        }
+        esp_println::println!("teddiebox: MMA8451 at {:#04x}", mma8451::regs::ADDRESS);
+        if accel.init().is_err() {
+            esp_println::println!("teddiebox: MMA8451 would not start");
+            return None;
+        }
+        Some(Accel::Mma8451(accel))
+    }
+
+    fn start_lis3dh(bus: &'a RefCell<Bus>) -> Option<Accel<'a>> {
         let Some(address) = [lis::ADDRESS_SA0_LOW, lis::ADDRESS_SA0_HIGH]
             .into_iter()
             .find(|&candidate| {
@@ -47,7 +84,7 @@ impl<'a> Motion<'a> {
                 )
             })
         else {
-            esp_println::println!("teddiebox: no LIS3DH at 0x18 or 0x19");
+            esp_println::println!("teddiebox: no MMA8451 at 0x1d, no LIS3DH at 0x18 or 0x19");
             return None;
         };
 
@@ -57,23 +94,18 @@ impl<'a> Motion<'a> {
             esp_println::println!("teddiebox: LIS3DH would not start");
             return None;
         }
-
         let mut slap = SlapArm::new();
         slap.arm_initial(&mut accel);
-        Some(Self {
-            accel,
-            irq,
-            slap,
-            last_slap: None,
-            since_tilt: 0,
-            tilt_failed: false,
-        })
+        Some(Accel::Lis3dh(accel, slap))
     }
 
-    /// One pass of the bus task's loop: re-arms the detector if the console
-    /// changed its settings, and reads the tilt every [`TILT_EVERY`] passes.
+    /// One pass of the bus task's loop: re-arms the LIS3DH's detector if the
+    /// console changed its settings, and reads the tilt every
+    /// [`TILT_EVERY`] passes.
     pub(crate) fn pass(&mut self) {
-        self.slap.rearm(&mut self.accel);
+        if let Accel::Lis3dh(accel, slap) = &mut self.accel {
+            slap.rearm(accel);
+        }
         self.since_tilt += 1;
         if self.since_tilt < TILT_EVERY {
             return;
@@ -82,29 +114,32 @@ impl<'a> Motion<'a> {
         self.poll_tilt();
     }
 
+    /// The samples waiting in the FIFO, in milligees, and how many.
+    fn fifo_mg(&mut self, samples: &mut [[i16; 3]; FIFO_DEPTH]) -> Option<usize> {
+        match &mut self.accel {
+            Accel::Mma8451(accel) => accel.fifo_mg(samples).ok().map(|fifo| fifo.samples),
+            Accel::Lis3dh(accel, _) => accel.fifo_mg(samples).ok(),
+        }
+    }
+
     /// Tells the reducer which way the box leans, if it does, from the
     /// samples in the FIFO, as stock firmware does.
     ///
-    /// Not while a click waits: its side is read from the FIFO after it, and
+    /// Not while a slap waits: its side is read from the FIFO after it, and
     /// emptying the FIFO now would leave too few samples.
     fn poll_tilt(&mut self) {
         if self.irq.is_high() {
             return;
         }
         let mut samples = [[0i16; 3]; FIFO_DEPTH];
-        let n = match self.accel.fifo_mg(&mut samples) {
-            Ok(n) => {
-                self.tilt_failed = false;
-                n
+        let Some(n) = self.fifo_mg(&mut samples) else {
+            if !self.tilt_failed {
+                esp_println::println!("teddiebox: accelerometer tilt read failed");
+                self.tilt_failed = true;
             }
-            Err(_) => {
-                if !self.tilt_failed {
-                    esp_println::println!("teddiebox: LIS3DH tilt read failed");
-                    self.tilt_failed = true;
-                }
-                return;
-            }
+            return;
         };
+        self.tilt_failed = false;
         let Some(side) = board::tilt(&samples[..n]) else {
             return;
         };
@@ -116,43 +151,36 @@ impl<'a> Motion<'a> {
         }
     }
 
-    /// Waits for a click.
+    /// Waits for a slap.
     ///
-    /// On the line's level, not an edge: the click stays latched until read,
+    /// On the line's level, not an edge: the slap stays latched until read,
     /// so one that came while the task was busy is not lost.
     pub(crate) async fn clicked(&mut self) {
         self.irq.wait_for_high().await;
     }
 
-    /// Decides which side the click came from and sends it on as a slap.
+    /// Decides which side the slap came from and sends it on.
     ///
-    /// As stock firmware does: the FIFO is read 40 ms after the click, so it
-    /// holds the impact and what followed, then the click is cleared. Stock
-    /// counts the 40 ms from the interrupt; this counts from when the task
-    /// saw it, so a click seen late may have left the FIFO, and then no side
-    /// is found.
+    /// A LIS3DH's FIFO is read 40 ms after the click, as stock firmware does,
+    /// so it holds the impact and what followed. Stock counts the 40 ms from
+    /// the interrupt; this counts from when the task saw it, so a click seen
+    /// late may have left the FIFO, and then no side is found. The wait comes
+    /// before the samples' buffer, so the buffer is not kept across it.
     pub(crate) async fn slap(&mut self) {
-        Timer::after(SLAP_SETTLE).await;
+        if matches!(self.accel, Accel::Lis3dh(..)) {
+            Timer::after(SLAP_SETTLE).await;
+        }
         let mut samples = [[0i16; 3]; FIFO_DEPTH];
-        let read = self.accel.fifo_mg(&mut samples);
-        let click = self.accel.take_click();
-        let (n, click) = match (read, click) {
-            (Ok(n), Ok(Some(click))) => (n, click),
-            (Ok(_), Ok(None)) => return,
-            _ => {
-                esp_println::println!("teddiebox: LIS3DH click read failed");
-                return;
-            }
+        let n = match &mut self.accel {
+            Accel::Mma8451(accel) => mma8451_slap(accel, &mut samples),
+            Accel::Lis3dh(accel, slap) => lis3dh_slap(accel, slap, &mut samples),
+        };
+        let Some(n) = n else {
+            return;
         };
         let side = board::slap_side(&samples[..n]);
-        // Always printed: clicks are rare, and this is what calibrating reads.
-        esp_println::println!(
-            "teddiebox: click raw {:#04x}, {n} samples, side {side:?}, threshold {}",
-            click.raw,
-            self.slap
-                .confirmed
-                .map_or(-1, |t| i16::from(clamped_threshold(t)))
-        );
+        // Always printed: slaps are rare, and this is what calibrating reads.
+        esp_println::println!("teddiebox: slap, {n} samples, side {side:?}");
         let Some(side) = side else {
             return;
         };
@@ -170,6 +198,49 @@ impl<'a> Motion<'a> {
             .is_err()
         {
             esp_println::println!("teddiebox: input queue full, slap dropped");
+        }
+    }
+}
+
+/// Reads an MMA8451's slap, as stock firmware does: at once, because the part
+/// has already filled its FIFO around the pulse, then the pulse is cleared. A
+/// slap counts only once the FIFO is full. The number of samples, or `None` for
+/// no slap.
+fn mma8451_slap(
+    accel: &mut Mma8451<Device<'_>>,
+    samples: &mut [[i16; 3]; FIFO_DEPTH],
+) -> Option<usize> {
+    match (accel.fifo_mg(samples), accel.take_pulse()) {
+        (Ok(fifo), Ok(true)) if fifo.full => Some(fifo.samples),
+        (Ok(_), Ok(_)) => None,
+        _ => {
+            esp_println::println!("teddiebox: MMA8451 slap read failed");
+            None
+        }
+    }
+}
+
+/// Reads a LIS3DH's click, as stock firmware does: the FIFO, then the click is
+/// cleared. The number of samples, or `None` for no click.
+fn lis3dh_slap(
+    accel: &mut Lis3dh<Device<'_>>,
+    slap: &SlapArm,
+    samples: &mut [[i16; 3]; FIFO_DEPTH],
+) -> Option<usize> {
+    match (accel.fifo_mg(samples), accel.take_click()) {
+        (Ok(n), Ok(Some(click))) => {
+            esp_println::println!(
+                "teddiebox: LIS3DH click raw {:#04x}, threshold {}",
+                click.raw,
+                slap.confirmed
+                    .map_or(-1, |t| i16::from(clamped_threshold(t)))
+            );
+            Some(n)
+        }
+        (Ok(_), Ok(None)) => None,
+        _ => {
+            esp_println::println!("teddiebox: LIS3DH click read failed");
+            None
         }
     }
 }
@@ -280,7 +351,7 @@ impl SlapArm {
     }
 }
 
-/// `CLICK_THS`, settable from the console without a reflash.
+/// The LIS3DH's `CLICK_THS`, settable from the console without a reflash.
 ///
 /// Stock firmware's threshold: 100 steps of 62 mg at the +/-8 g range
 /// `init` selects, 6.25 g. Handling the box stays below it.
@@ -312,8 +383,8 @@ const SLAP_AXES: ClickAxes = ClickAxes {
     y: true,
     z: true,
 };
-/// `TIME_LIMIT`, in sample periods, settable from the console: stock's 80,
-/// 200 ms at the 400 Hz `init` sets.
+/// The LIS3DH's `TIME_LIMIT`, in sample periods, settable from the console:
+/// stock's 80, 200 ms at the 400 Hz `init` sets.
 pub(crate) static SLAP_TIME_LIMIT: AtomicU8 = AtomicU8::new(80);
 /// `TIME_LATENCY`, in sample periods: stock's 255, about 640 ms.
 const SLAP_LATENCY: u8 = 255;

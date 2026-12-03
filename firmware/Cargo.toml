@@ -31,6 +31,7 @@ teddiebox-console = { path = "../crates/teddiebox-console" }
 teddiebox-assets = { path = "../crates/teddiebox-assets" }
 teddiebox-wifikey = { path = "../crates/teddiebox-wifikey" }
 lis3dh = { path = "../crates/lis3dh" }
+mma8451 = { path = "../crates/mma8451" }
 tlv320dac3100 = { path = "../crates/tlv320dac3100" }
 esp-hal = { version = "1.2", features = ["esp32s3", "unstable", "rt"] }
 # `esp-radio` enables the esp-radio-rtos-driver integration; without it the
