@@ -5,6 +5,7 @@
 pub mod freshness;
 pub mod request;
 pub mod response;
+pub mod rtnl;
 pub mod stream;
 
 pub use request::{
