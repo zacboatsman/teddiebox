@@ -12,12 +12,12 @@ use teddiebox_core::Event;
 
 use crate::pins::BoardPins;
 use crate::{
-    audio, battery, codec, go_dark, heap, i2c_bus, inputs, led, nfc, not_in_this_build, ota,
-    reboot, reboot_to_download, set_ears_skip, set_password, set_ssid, sleep_now, stack,
-    FetchRequest, ASKED, AUTO_SLEEP, CONTENT_DIRECTORY, CONTENT_FILE, FETCH_REQUEST, LANGUAGE,
-    NET_DOWN, NET_GET, NET_REQUEST, NET_SCAN, NET_STATUS, NET_TLS, NET_UP, PCM_FRAMES, REQUEST,
-    REQUEST_CACHE, REQUEST_CONTENT, REQUEST_CRC, REQUEST_PCM, REQUEST_TAF, REQUEST_TONE,
-    REQUEST_WALK, REQUEST_WAV, STAY_AWAKE,
+    audio, battery, codec, go_dark, heap, inputs, led, motion, nfc, not_in_this_build, ota, reboot,
+    reboot_to_download, set_ears_skip, set_password, set_ssid, sleep_now, stack, FetchRequest,
+    ASKED, AUTO_SLEEP, CONTENT_DIRECTORY, CONTENT_FILE, FETCH_REQUEST, LANGUAGE, NET_DOWN, NET_GET,
+    NET_REQUEST, NET_SCAN, NET_STATUS, NET_TLS, NET_UP, PCM_FRAMES, REQUEST, REQUEST_CACHE,
+    REQUEST_CONTENT, REQUEST_CRC, REQUEST_PCM, REQUEST_TAF, REQUEST_TONE, REQUEST_WALK,
+    REQUEST_WAV, STAY_AWAKE,
 };
 use teddiebox_board::{Gates, Rail};
 
@@ -269,10 +269,10 @@ pub(crate) async fn bench(
         }
         Some(Command::BatteryLog { seconds }) => set_batlog(seconds),
         Some(Command::SlapTimeLimit { limit }) => {
-            i2c_bus::SLAP_TIME_LIMIT.store(limit, Ordering::Relaxed);
+            motion::SLAP_TIME_LIMIT.store(limit, Ordering::Relaxed);
         }
         Some(Command::SlapThreshold { threshold }) => {
-            i2c_bus::SLAP_THRESHOLD.store(threshold, Ordering::Relaxed);
+            motion::SLAP_THRESHOLD.store(threshold, Ordering::Relaxed);
         }
         Some(Command::Stop) => {
             audio::STOP.store(true, Ordering::Relaxed);

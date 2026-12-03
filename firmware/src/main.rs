@@ -13,6 +13,7 @@ mod index;
 mod inputs;
 mod led;
 mod libc_shim;
+mod motion;
 mod net;
 mod nfc;
 mod ota;
