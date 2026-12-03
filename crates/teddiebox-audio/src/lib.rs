@@ -147,6 +147,13 @@ impl<'b, S: PageSource, D: OpusDecode> TafDecoder<'b, S, D> {
         Ok(next)
     }
 
+    /// Goes back to the start of the chapter playing, and returns it.
+    pub fn restart_chapter(&mut self) -> Result<usize, AudioError> {
+        let chapter = self.chapter();
+        self.seek_to_chapter(chapter)?;
+        Ok(chapter)
+    }
+
     /// Skips back to the start of the previous chapter, and from the first
     /// chapter to the last, as stock firmware does. Returns the chapter
     /// now playing, zero-based.
@@ -378,6 +385,26 @@ mod tests {
         // Then
         assert_eq!(skip, Ok(0));
         assert_eq!(dec.chapter(), 0);
+    }
+
+    #[test]
+    fn restarting_a_chapter_plays_it_from_its_first_packet() {
+        // Given: two packets into the second chapter
+        let expected = audio_packets(CHAPTERS, 1);
+        let mut buffers = TafBuffers::new();
+        let mut dec = chapters_decoder(&mut buffers);
+        let mut pcm = [0i16; MAX_FRAME_SAMPLES];
+        dec.seek_to_chapter(1).unwrap();
+        dec.next_frame(&mut pcm).unwrap();
+        dec.next_frame(&mut pcm).unwrap();
+
+        // When
+        let restarted = dec.restart_chapter();
+        dec.next_frame(&mut pcm).unwrap();
+
+        // Then
+        assert_eq!(restarted, Ok(1));
+        assert_eq!(dec.decoder.packets.last(), expected.first());
     }
 
     #[test]

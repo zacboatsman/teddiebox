@@ -7,7 +7,7 @@
 //! Buffer accounting ([`teddiebox_core::cushion`]) and WAV header parsing
 //! ([`teddiebox_core::wav`]) are tested on the host. This file drives the DMA.
 
-use core::sync::atomic::{AtomicBool, AtomicI8, AtomicU32, AtomicU8};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8};
 use portable_atomic::Ordering;
 
 use embassy_futures::yield_now;
@@ -353,8 +353,8 @@ impl From<bool> for Finish {
     }
 }
 
-/// Set to ask whatever is playing to skip a chapter at the next frame:
-/// [`SKIP_FORWARD`] or [`SKIP_BACK`].
+/// Set to ask whatever is playing to move to a chapter's start at the next
+/// frame: [`SKIP_NEXT`], [`SKIP_PREVIOUS`] or [`SKIP_RESTART`].
 ///
 /// Read by the playback loop, like [`STOP`], and set by whoever decides a
 /// chapter should change. This module does not know about ears.
@@ -362,11 +362,12 @@ impl From<bool> for Finish {
 /// The last request wins; requests do not add up. A held ear takes over half
 /// a second to recognise and a frame is 60 ms, so each request is read before
 /// the next arrives.
-pub static SKIP: AtomicI8 = AtomicI8::new(SKIP_NONE);
+pub static SKIP: AtomicU8 = AtomicU8::new(SKIP_NONE);
 
-pub const SKIP_NONE: i8 = 0;
-pub const SKIP_FORWARD: i8 = 1;
-pub const SKIP_BACK: i8 = -1;
+pub const SKIP_NONE: u8 = 0;
+pub const SKIP_NEXT: u8 = 1;
+pub const SKIP_PREVIOUS: u8 = 2;
+pub const SKIP_RESTART: u8 = 3;
 
 /// A cue waiting to sound: [`CUE_NONE`], or a [`Cue::code`].
 ///
@@ -640,9 +641,10 @@ fn handle_skip(
     instead: &mut Option<CueSamples>,
 ) {
     let (moved, cue) = match SKIP.swap(SKIP_NONE, Ordering::Relaxed) {
-        SKIP_NONE => return,
-        n if n > 0 => (decoder.next_chapter(), Cue::SkipForward),
-        _ => (decoder.previous_chapter(), Cue::SkipBack),
+        SKIP_NEXT => (decoder.next_chapter(), Cue::SkipForward),
+        SKIP_PREVIOUS => (decoder.previous_chapter(), Cue::SkipBack),
+        SKIP_RESTART => (decoder.restart_chapter(), Cue::SkipBack),
+        _ => return,
     };
     match moved {
         Ok(chapter) => {

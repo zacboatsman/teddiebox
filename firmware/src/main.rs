@@ -1193,16 +1193,21 @@ fn perform(action: Action, index: &CardIndex<'_>, token: Option<[u8; 32]>) {
             );
         }
 
-        // Only the direction is given; the decoder knows the chapters and
-        // what to do at either end of the story.
+        // Only the move is given; the decoder knows the chapters and what to
+        // do at either end of the story.
         Action::NextTrack => {
             esp_println::println!("teddiebox: skip forward");
-            audio::SKIP.store(audio::SKIP_FORWARD, Ordering::Relaxed);
+            audio::SKIP.store(audio::SKIP_NEXT, Ordering::Relaxed);
         }
 
         Action::PrevTrack => {
             esp_println::println!("teddiebox: skip back");
-            audio::SKIP.store(audio::SKIP_BACK, Ordering::Relaxed);
+            audio::SKIP.store(audio::SKIP_PREVIOUS, Ordering::Relaxed);
+        }
+
+        Action::RestartChapter => {
+            esp_println::println!("teddiebox: restart chapter");
+            audio::SKIP.store(audio::SKIP_RESTART, Ordering::Relaxed);
         }
 
         Action::AbortFetch => {
