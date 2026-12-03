@@ -9,6 +9,7 @@
 //! needs several readings that agree — an arrival, a departure by absence, and
 //! a departure because another figure replaced it.
 
+use crate::known_figures::{Known, KnownFigures};
 use crate::{Event, TagUid};
 
 /// Consecutive readings of the same tag before it counts as arrived.
@@ -28,8 +29,9 @@ pub const MISSES_TO_LEAVE: u8 = 4;
 /// How often a box with no figure is read.
 ///
 /// This sets about half of how long a placement takes to be noticed. The
-/// reader's field is always on, so polling faster costs CPU time (about 12 ms
-/// per empty poll), not extra field time.
+/// reader's field is on only for each poll (see [`PlatePoll::poll`]), so
+/// polling faster costs field time as well as CPU time (about 12 ms per
+/// empty poll).
 ///
 /// Still, do not lower it freely: every poll transmits, the battery has
 /// no protection circuit, and a brownout has been seen while transmitting to
@@ -641,15 +643,17 @@ mod tests {
 /// `firmware/`. Only the calls [`PlatePoll::poll`] chooses between are here,
 /// so the choice can be exercised on the host against a fake.
 pub trait PlateReader {
-    /// Re-reads an already-identified figure. Answers only while it is still
-    /// there and still unlocked.
-    fn identify(&mut self) -> Option<[u8; 8]>;
-    /// Whether anything at all answers the box, unlocked or not.
+    /// Whether anything at all answers the box, locked or not.
     fn tag_present(&mut self) -> bool;
+    /// Whether the figure with `uid` is on the box, locked or not. Only that
+    /// figure answers.
+    fn answers(&mut self, uid: &[u8; 8]) -> bool;
     /// Identifies whatever is on the box, unlocking it with `password`
     /// first. The one call that sends the password, so it is only made when
-    /// [`Self::tag_present`] found something to unlock.
+    /// something answered and no figure the box knows did.
     fn inventory_unlocked(&mut self, password: u32) -> Option<[u8; 8]>;
+    /// Reads the token of the figure with `uid`, which must be unlocked.
+    fn read_token(&mut self, uid: &[u8; 8]) -> Option<[u8; 32]>;
 }
 
 /// What one call to [`PlatePoll::poll`] found, once it actually polled.
@@ -668,7 +672,7 @@ pub struct Polled {
 }
 
 /// Polls the box on the schedule [`Presence`] sets, picking the cheapest
-/// reader call each time.
+/// reader calls each time, and remembers the figures it has read.
 ///
 /// Owns everything the schedule depends on, so the caller only threads a
 /// reader, whether polling is switched on, the password and the clock
@@ -678,9 +682,11 @@ pub struct PlatePoll {
     arrivals_to_agree: u8,
     misses_to_leave: u8,
     was_polling: bool,
-    believed_present: bool,
+    /// The figure the last poll found, asked for first.
+    found: Option<[u8; 8]>,
     misses: u16,
     next_poll_ms: u64,
+    known: KnownFigures,
 }
 
 impl PlatePoll {
@@ -690,9 +696,10 @@ impl PlatePoll {
             arrivals_to_agree,
             misses_to_leave,
             was_polling: false,
-            believed_present: false,
+            found: None,
             misses: 0,
             next_poll_ms: 0,
+            known: KnownFigures::new(),
         }
     }
 
@@ -705,16 +712,35 @@ impl PlatePoll {
         self.next_poll_ms
     }
 
+    /// Whether [`poll`](Self::poll) would read the box at `now_ms`, so the
+    /// caller can put the field on first.
+    pub const fn due(&self, polling: bool, now_ms: u64) -> bool {
+        polling && (!self.was_polling || now_ms >= self.next_poll_ms)
+    }
+
+    /// The token read from the figure with `uid`, if it is one the box
+    /// knows.
+    pub fn token(&self, uid: &[u8; 8]) -> Option<[u8; 32]> {
+        self.known.token(uid)
+    }
+
     /// Polls `reader` if switching on or due, and reports what happened.
     ///
     /// `None` when nothing was asked of `reader` this call: polling is off,
     /// or the next poll is not due yet at `now_ms`.
     ///
+    /// The caller puts the reader's field on before a poll that is
+    /// [`due`](Self::due) and takes it away after, as stock firmware does
+    /// around each poll. A figure is locked again once its field goes, so a
+    /// figure the box knows is recognised by its UID rather than unlocked
+    /// and read again.
+    ///
     /// **Switching polling on forgets what the box held.** [`Presence`]
     /// reports changes, not states, so a figure it already believed present
     /// would not be reported again — and while polling was off the figure
     /// may have left or been swapped. Turning polling on always starts
-    /// fresh, whatever `reader` says on the first poll after.
+    /// fresh, whatever `reader` says on the first poll after. The figures it
+    /// knows stay known.
     pub fn poll(
         &mut self,
         reader: &mut impl PlateReader,
@@ -724,7 +750,7 @@ impl PlatePoll {
     ) -> Option<Polled> {
         if polling && !self.was_polling {
             self.presence = Presence::new(self.arrivals_to_agree, self.misses_to_leave);
-            self.believed_present = false;
+            self.found = None;
             self.misses = 0;
             self.next_poll_ms = now_ms;
         }
@@ -734,18 +760,7 @@ impl PlatePoll {
             return None;
         }
 
-        // Which request is cheapest depends on what was there last time.
-        // Always sending the full unlock caused 49 audio DMA restarts in
-        // 70 s of playback, against 0 with polling off, because every
-        // unanswered exchange blocks the reader task for the whole
-        // IRQ_POLL_ATTEMPTS window.
-        let seen = if self.believed_present {
-            reader.identify()
-        } else if reader.tag_present() {
-            reader.inventory_unlocked(password)
-        } else {
-            None
-        };
+        let seen = self.read(reader, password);
 
         let misses_before = self.misses;
         self.misses = if seen.is_none() {
@@ -753,7 +768,7 @@ impl PlatePoll {
         } else {
             0
         };
-        self.believed_present = seen.is_some();
+        self.found = seen;
 
         let event = self.presence.feed(seen.map(TagUid));
         self.next_poll_ms = now_ms + u64::from(self.presence.poll_again_in_ms());
@@ -764,66 +779,107 @@ impl PlatePoll {
             misses_now: self.misses,
         })
     }
+
+    /// The figure on the box, from the cheapest calls that can tell.
+    ///
+    /// The figure found last time is asked for by its UID, one exchange.
+    /// Otherwise, once something answers at all, the figures the box knows
+    /// are asked in turn, as stock firmware asks them. Only a figure the
+    /// box does not know is unlocked and read: the full unlock on every
+    /// poll caused 49 audio DMA restarts in 70 s of playback, because
+    /// every unanswered exchange blocks the reader task for the whole
+    /// `IRQ_POLL_ATTEMPTS` window.
+    fn read(&mut self, reader: &mut impl PlateReader, password: u32) -> Option<[u8; 8]> {
+        let last = self.found;
+        if let Some(uid) = last {
+            if reader.answers(&uid) {
+                return Some(uid);
+            }
+        }
+        if !reader.tag_present() {
+            return None;
+        }
+        // The last figure has just not answered; asking it again would cost
+        // another unanswered exchange.
+        if let Some(known) = self
+            .known
+            .find(|uid| Some(*uid) != last && reader.answers(uid))
+        {
+            return Some(known.uid);
+        }
+        let uid = reader.inventory_unlocked(password)?;
+        // A figure whose token could not be read still plays what is on the
+        // card; it is read again the next time it is placed.
+        if let Some(token) = reader.read_token(&uid) {
+            self.known.remember(Known { uid, token });
+        }
+        Some(uid)
+    }
 }
 
 #[cfg(test)]
 mod plate_poll_tests {
     use super::*;
 
-    const UID: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+    const A: [u8; 8] = [0xE0, 0x04, 0x03, 0, 0, 0, 0, 0xA];
+    const B: [u8; 8] = [0xE0, 0x04, 0x03, 0, 0, 0, 0, 0xB];
+    const TOKEN: [u8; 32] = [0x5A; 32];
     const PASSWORD: u32 = 0xDEAD_BEEF;
 
+    /// A box holding at most one figure, which answers however it is asked,
+    /// and counts each call.
     #[derive(Default)]
     struct FakeReader {
-        identify: Option<[u8; 8]>,
-        tag_present: bool,
-        inventory_unlocked: Option<[u8; 8]>,
-        identify_calls: u8,
+        on_box: Option<[u8; 8]>,
+        token_unreadable: bool,
+        answers_calls: u8,
         tag_present_calls: u8,
         inventory_unlocked_calls: u8,
-        inventory_unlocked_password: Option<u32>,
+        read_token_calls: u8,
+        password: Option<u32>,
     }
 
     impl PlateReader for FakeReader {
-        fn identify(&mut self) -> Option<[u8; 8]> {
-            self.identify_calls += 1;
-            self.identify
-        }
-
         fn tag_present(&mut self) -> bool {
             self.tag_present_calls += 1;
-            self.tag_present
+            self.on_box.is_some()
+        }
+
+        fn answers(&mut self, uid: &[u8; 8]) -> bool {
+            self.answers_calls += 1;
+            self.on_box == Some(*uid)
         }
 
         fn inventory_unlocked(&mut self, password: u32) -> Option<[u8; 8]> {
             self.inventory_unlocked_calls += 1;
-            self.inventory_unlocked_password = Some(password);
-            self.inventory_unlocked
+            self.password = Some(password);
+            self.on_box
+        }
+
+        fn read_token(&mut self, uid: &[u8; 8]) -> Option<[u8; 32]> {
+            self.read_token_calls += 1;
+            (self.on_box == Some(*uid) && !self.token_unreadable).then_some(TOKEN)
         }
     }
 
-    /// How often each call was made: `identify`, `tag_present`, then
-    /// `inventory_unlocked`.
-    fn calls(reader: &FakeReader) -> (u8, u8, u8) {
+    /// How often each call was made: `answers`, `tag_present`,
+    /// `inventory_unlocked`, then `read_token`.
+    fn calls(reader: &FakeReader) -> (u8, u8, u8, u8) {
         (
-            reader.identify_calls,
+            reader.answers_calls,
             reader.tag_present_calls,
             reader.inventory_unlocked_calls,
+            reader.read_token_calls,
         )
     }
 
-    /// A box nothing answers.
-    fn empty_plate() -> FakeReader {
+    fn empty_box() -> FakeReader {
         FakeReader::default()
     }
 
-    /// A figure that answers whichever way it is asked: once the first poll
-    /// finds it, later polls believe it present and switch to `identify`.
-    fn figure_on_plate() -> FakeReader {
+    fn holding(uid: [u8; 8]) -> FakeReader {
         FakeReader {
-            tag_present: true,
-            inventory_unlocked: Some(UID),
-            identify: Some(UID),
+            on_box: Some(uid),
             ..FakeReader::default()
         }
     }
@@ -832,29 +888,29 @@ mod plate_poll_tests {
     fn polling_off_never_touches_the_reader() {
         // Given
         let mut poll = PlatePoll::new(2, 4);
-        let mut reader = figure_on_plate();
+        let mut reader = holding(A);
 
         // When
         let polled = poll.poll(&mut reader, false, PASSWORD, 0);
 
         // Then
         assert_eq!(polled, None);
-        assert_eq!(calls(&reader), (0, 0, 0));
+        assert_eq!(calls(&reader), (0, 0, 0, 0));
     }
 
     #[test]
     fn not_due_yet_returns_none_without_touching_the_reader() {
         // Given
         let mut poll = PlatePoll::new(2, 4);
-        poll.poll(&mut empty_plate(), true, PASSWORD, 0);
-        let mut reader = empty_plate();
+        poll.poll(&mut empty_box(), true, PASSWORD, 0);
+        let mut reader = empty_box();
 
         // When
         let polled = poll.poll(&mut reader, true, PASSWORD, 0);
 
         // Then
         assert_eq!(polled, None);
-        assert_eq!(calls(&reader), (0, 0, 0));
+        assert_eq!(calls(&reader), (0, 0, 0, 0));
     }
 
     /// The firmware sleeps until this time, so it sets how often the reader
@@ -865,92 +921,153 @@ mod plate_poll_tests {
         let mut poll = PlatePoll::new(2, 4);
 
         // When
-        poll.poll(&mut empty_plate(), true, PASSWORD, 1_000);
+        poll.poll(&mut empty_box(), true, PASSWORD, 1_000);
 
         // Then
         assert_eq!(poll.next_poll_ms(), 1_200);
     }
 
+    /// The firmware puts the field on only for a poll that will read.
     #[test]
-    fn neither_present_nor_believed_polls_nothing_further() {
+    fn a_poll_is_due_when_switching_on_and_once_its_interval_has_passed() {
         // Given
         let mut poll = PlatePoll::new(2, 4);
-        let mut reader = empty_plate();
+        let first = poll.due(true, 1_000);
+        poll.poll(&mut empty_box(), true, PASSWORD, 1_000);
+
+        // When
+        let due = [
+            poll.due(false, 1_200),
+            poll.due(true, 1_199),
+            poll.due(true, 1_200),
+        ];
+
+        // Then
+        assert!(first);
+        assert_eq!(due, [false, false, true]);
+    }
+
+    #[test]
+    fn an_empty_box_is_only_asked_whether_anything_answers() {
+        // Given
+        let mut poll = PlatePoll::new(2, 4);
+        let mut reader = empty_box();
 
         // When
         poll.poll(&mut reader, true, PASSWORD, 0);
 
         // Then
-        assert_eq!(calls(&reader), (0, 1, 0));
+        assert_eq!(calls(&reader), (0, 1, 0, 0));
     }
 
     #[test]
-    fn a_figure_not_yet_believed_present_is_unlocked_with_the_password() {
+    fn a_figure_the_box_does_not_know_is_unlocked_and_its_token_read() {
         // Given
         let mut poll = PlatePoll::new(2, 4);
-        let mut reader = figure_on_plate();
+        let mut reader = holding(A);
 
         // When
         poll.poll(&mut reader, true, PASSWORD, 0);
 
         // Then
-        assert_eq!(calls(&reader), (0, 1, 1));
-        assert_eq!(reader.inventory_unlocked_password, Some(PASSWORD));
+        assert_eq!(calls(&reader), (0, 1, 1, 1));
+        assert_eq!(reader.password, Some(PASSWORD));
+        assert_eq!(poll.token(&A), Some(TOKEN));
     }
 
     #[test]
-    fn a_figure_believed_present_is_only_re_identified() {
+    fn the_figure_found_last_time_is_asked_for_by_its_uid_alone() {
         // Given
         let mut poll = PlatePoll::new(2, 4);
-        poll.poll(&mut figure_on_plate(), true, PASSWORD, 0);
-        let mut reader = figure_on_plate();
+        poll.poll(&mut holding(A), true, PASSWORD, 0);
+        let mut reader = holding(A);
 
         // When
-        poll.poll(&mut reader, true, PASSWORD, 1000);
+        poll.poll(&mut reader, true, PASSWORD, 1_000);
 
         // Then
-        assert_eq!(calls(&reader), (1, 0, 0));
+        assert_eq!(calls(&reader), (1, 0, 0, 0));
     }
 
-    /// The documented reason polling has to reset on: without it, turning
-    /// polling back on with the same figure still on the box would poll it
-    /// as already-believed-present forever, when a swap or a lift while
+    /// Stock firmware's cache: no password, no token read.
+    #[test]
+    fn a_figure_put_back_is_recognised_without_unlocking_it() {
+        // Given: A was read, then lifted
+        let mut poll = PlatePoll::new(2, 4);
+        poll.poll(&mut holding(A), true, PASSWORD, 0);
+        poll.poll(&mut empty_box(), true, PASSWORD, 1_000);
+        let mut reader = holding(A);
+
+        // When
+        let polled = poll.poll(&mut reader, true, PASSWORD, 2_000);
+
+        // Then
+        assert_eq!(calls(&reader), (1, 1, 0, 0));
+        assert_eq!(polled.map(|p| p.misses_now), Some(0));
+    }
+
+    #[test]
+    fn the_figure_that_just_did_not_answer_is_not_asked_again() {
+        // Given: A was read, then B took its place
+        let mut poll = PlatePoll::new(2, 4);
+        poll.poll(&mut holding(A), true, PASSWORD, 0);
+        let mut reader = holding(B);
+
+        // When
+        poll.poll(&mut reader, true, PASSWORD, 1_000);
+
+        // Then: A once by its UID, then B unlocked and read
+        assert_eq!(calls(&reader), (1, 1, 1, 1));
+        assert_eq!(poll.token(&B), Some(TOKEN));
+    }
+
+    /// It still plays what is on the card.
+    #[test]
+    fn a_figure_whose_token_cannot_be_read_is_found_but_not_remembered() {
+        // Given
+        let mut poll = PlatePoll::new(2, 4);
+        let mut reader = FakeReader {
+            token_unreadable: true,
+            ..holding(A)
+        };
+
+        // When
+        let polled = poll.poll(&mut reader, true, PASSWORD, 0);
+
+        // Then
+        assert_eq!(polled.map(|p| p.misses_now), Some(0));
+        assert_eq!(poll.token(&A), None);
+    }
+
+    /// The documented reason polling has to reset on: a lift or a swap while
     /// polling was off is exactly what the next poll needs to notice.
     #[test]
-    fn switching_polling_on_forgets_a_previously_believed_figure() {
-        // Given: a figure believed present, then polling switched off
+    fn switching_polling_on_forgets_the_figure_found_but_not_the_ones_known() {
+        // Given: A found, then polling switched off
         let mut poll = PlatePoll::new(2, 4);
-        poll.poll(&mut figure_on_plate(), true, PASSWORD, 0);
-        assert_eq!(poll.poll(&mut empty_plate(), false, PASSWORD, 1000), None);
-        let mut reader = empty_plate();
+        poll.poll(&mut holding(A), true, PASSWORD, 0);
+        assert_eq!(poll.poll(&mut empty_box(), false, PASSWORD, 1_000), None);
+        let mut reader = holding(A);
 
         // When
-        poll.poll(&mut reader, true, PASSWORD, 2000);
+        poll.poll(&mut reader, true, PASSWORD, 2_000);
 
-        // Then
-        assert_eq!(
-            calls(&reader),
-            (0, 1, 0),
-            "a forgotten figure is asked for like a new one, not re-identified"
-        );
+        // Then: asked for like a figure put back, not one found last time
+        assert_eq!(calls(&reader), (1, 1, 0, 0));
     }
 
     #[test]
-    fn a_miss_is_not_reported_until_the_plate_answers_again() {
+    fn a_miss_is_not_reported_until_the_box_answers_again() {
         // Given
         let mut poll = PlatePoll::new(2, 4);
 
         // When
-        let resumed = [
-            (empty_plate(), 0),
-            (empty_plate(), 1000),
-            (figure_on_plate(), 2000),
-        ]
-        .map(|(mut reader, at)| {
-            poll.poll(&mut reader, true, PASSWORD, at)
-                .unwrap()
-                .resumed_after_misses
-        });
+        let resumed =
+            [(empty_box(), 0), (empty_box(), 1000), (holding(A), 2000)].map(|(mut reader, at)| {
+                poll.poll(&mut reader, true, PASSWORD, at)
+                    .unwrap()
+                    .resumed_after_misses
+            });
 
         // Then
         assert_eq!(resumed, [None, None, Some(2)]);
@@ -962,9 +1079,7 @@ mod plate_poll_tests {
         let mut poll = PlatePoll::new(2, 4);
 
         // When
-        let polled = poll
-            .poll(&mut figure_on_plate(), true, PASSWORD, 0)
-            .unwrap();
+        let polled = poll.poll(&mut holding(A), true, PASSWORD, 0).unwrap();
 
         // Then
         assert_eq!(polled.resumed_after_misses, None);
@@ -977,25 +1092,25 @@ mod plate_poll_tests {
 
         // When
         let events = [0, 20].map(|at| {
-            poll.poll(&mut figure_on_plate(), true, PASSWORD, at)
+            poll.poll(&mut holding(A), true, PASSWORD, at)
                 .unwrap()
                 .event
         });
 
         // Then
-        assert_eq!(events, [None, Some(TagEvent::Arrived(TagUid(UID)))]);
+        assert_eq!(events, [None, Some(TagEvent::Arrived(TagUid(A)))]);
     }
 
     #[test]
     fn four_misses_leave_with_the_full_run_length() {
         // Given: a figure that has arrived
         let mut poll = PlatePoll::new(2, 4);
-        poll.poll(&mut figure_on_plate(), true, PASSWORD, 0);
-        poll.poll(&mut figure_on_plate(), true, PASSWORD, 20);
+        poll.poll(&mut holding(A), true, PASSWORD, 0);
+        poll.poll(&mut holding(A), true, PASSWORD, 20);
 
         // When
         let polls = [1000, 2000, 3000, 4000]
-            .map(|at| poll.poll(&mut empty_plate(), true, PASSWORD, at).unwrap());
+            .map(|at| poll.poll(&mut empty_box(), true, PASSWORD, at).unwrap());
 
         // Then
         let last = polls[3];

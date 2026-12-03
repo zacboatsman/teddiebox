@@ -6,6 +6,7 @@ pub mod cue;
 pub mod cushion;
 pub mod i2c;
 pub mod input;
+pub mod known_figures;
 mod led;
 pub mod pipe;
 pub mod place;

@@ -31,6 +31,9 @@
 /// so these commands must be unaddressed. A custom command is marked by its
 /// command code and the manufacturer byte, not by a flag.
 pub const FLAGS: u8 = 0x02;
+/// [`FLAGS`] with the Address flag (bit 6, `0x20`): the request names its
+/// tag by UID, and only that tag answers.
+pub const ADDRESSED_FLAGS: u8 = 0x22;
 /// NXP's IC manufacturer code.
 pub const MFG_NXP: u8 = 0x04;
 
@@ -61,6 +64,16 @@ pub const VENDOR_DEFAULT_PASSWORD: u32 = 0x0F0F_0F0F;
 /// Builds the GET RANDOM NUMBER request.
 pub fn get_random_number_request() -> [u8; 3] {
     [FLAGS, CMD_GET_RANDOM_NUMBER, MFG_NXP]
+}
+
+/// Builds GET RANDOM NUMBER addressed to one tag, as stock firmware sends it
+/// to each figure it knows: the Address flag set, and the UID after the
+/// manufacturer code, least significant byte first.
+pub fn get_random_number_addressed_request(uid: &[u8; 8]) -> [u8; 11] {
+    let mut request = [0u8; 11];
+    request[..3].copy_from_slice(&[ADDRESSED_FLAGS, CMD_GET_RANDOM_NUMBER, MFG_NXP]);
+    request[3..].copy_from_slice(&crate::uid_on_the_wire(uid));
+    request
 }
 
 /// Builds the SET PASSWORD request.
