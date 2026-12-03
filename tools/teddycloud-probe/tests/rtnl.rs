@@ -34,6 +34,22 @@ fn teddycloud_takes_a_batch_of_every_entry() {
         Entry::Event(event::EAR_BIG),
         Entry::Event(event::FIGURE_LIFTED),
         Entry::TagLifted(uid),
+        Entry::CrashCause {
+            cause: 1,
+            detail: 412,
+        },
+        Entry::CrashTrace {
+            part: 0,
+            addresses: [0x4200_1234, 0x4037_8000, 0x4200_5678, 0x4201_9abc],
+        },
+        Entry::CrashTrace {
+            part: 1,
+            addresses: [0x4202_0000, 0, 0, 0],
+        },
+        Entry::CrashFile {
+            tail: *b"mware/src/net.rs",
+            len: 16,
+        },
     ];
     let mut batch = Vec::new();
     for (sequence, entry) in entries.into_iter().enumerate() {

@@ -1,6 +1,7 @@
 //! Crashes: the panic handler that keeps a record of one, a stalled task
-//! ending in one, and the boot that reports it, on the console and in
-//! `CRASH.TXT` on the card. The record itself is `teddiebox_core::crash`.
+//! ending in one, and the boot that reports it, on the console, in
+//! `CRASH.TXT` on the card and to teddyCloud. The record itself is
+//! `teddiebox_core::crash`.
 
 use core::panic::PanicInfo;
 
@@ -57,12 +58,16 @@ pub(crate) fn report_at_boot() {
 }
 
 /// Writes the kept record to `CRASH.TXT` on the card, replacing the last one
-/// there, and forgets it, so only this boot reports it.
+/// there, and to the telemetry batch, then forgets it, so only this boot
+/// reports it.
 pub(crate) fn write_pending(card: &Mounted) {
     let Some(record) = kept() else {
         return;
     };
     RECORD[0].store(0, Ordering::Relaxed);
+    for entry in teddiebox_core::telemetry::crash_entries(&record) {
+        crate::telemetry::record(entry);
+    }
     if let Err(reason) = card.write_crash_report(text(&record).as_bytes()) {
         esp_println::println!("teddiebox: crash report not written — {reason}");
     }
