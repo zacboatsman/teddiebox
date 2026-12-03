@@ -17,6 +17,7 @@ mod libc_shim;
 mod motion;
 mod net;
 mod nfc;
+mod offline;
 mod ota;
 mod pins;
 mod portal;
@@ -1113,6 +1114,7 @@ fn read_configuration_once(card: &storage::Mounted, done: &mut bool) {
     *done = true;
 
     read_anchor(card);
+    offline::read(card);
 
     let mut buffer = [0u8; CONFIG_BUFFER];
     match card.read_config(&mut buffer) {
@@ -1407,15 +1409,22 @@ fn perform(action: Action, index: &CardIndex<'_>, token: Option<[u8; 32]>) {
             }
         }
 
+        Action::GoOnline => {
+            esp_println::println!("teddiebox: plate turning offline mode off");
+            offline::set(index.card(), false);
+        }
+
         Action::EnterSetup => {
             esp_println::println!("teddiebox: plate restarting into setup");
             RESTART.store(RESTART_INTO_SETUP, Ordering::Relaxed);
         }
 
-        // The box keeps no settings beyond the card's; what the console
-        // changed lives in memory, so a restart puts them back.
+        // Beyond the card's, the box's own settings are offline mode and
+        // what the console changed, which lives in memory: a restart puts
+        // that back.
         Action::ResetSettings => {
             esp_println::println!("teddiebox: plate putting the settings back to the card's");
+            offline::set(index.card(), false);
             RESTART.store(RESTART_PLAIN, Ordering::Relaxed);
         }
 
@@ -1426,6 +1435,7 @@ fn perform(action: Action, index: &CardIndex<'_>, token: Option<[u8; 32]>) {
             if let Err(reason) = index.card().delete_config() {
                 esp_println::println!("teddiebox: plate {reason}");
             }
+            offline::set(index.card(), false);
             wifikey::erase();
             RESTART.store(RESTART_INTO_SETUP, Ordering::Relaxed);
         }
@@ -2333,6 +2343,10 @@ async fn bring_up(
     schedule: &mut teddiebox_wifikey::schedule::Schedule,
     stay_up: bool,
 ) -> Option<Unavailable> {
+    if offline::is_on() {
+        esp_println::println!("teddiebox: net offline mode is on — the radio stays off");
+        return Some(Unavailable::Offline);
+    }
     let Some(config) = credentials() else {
         esp_println::println!(
             "teddiebox: net no network — type `net ssid <name>`, then `net pw <passphrase>` unless it is open"
@@ -3237,6 +3251,7 @@ async fn main(spawner: Spawner) {
     // again. The console's `setup` command asks for the same thing across a
     // restart; the request is taken on every boot, so it never outlives one.
     let requested = setup::take_request();
+    offline::take_request();
     let held = larger.is_low() && smaller.is_low();
     if requested || held {
         esp_println::println!(
@@ -3259,6 +3274,7 @@ async fn main(spawner: Spawner) {
             p.WIFI,
             p.UART0,
             p.GPIO44,
+            [&larger, &smaller],
         )
         .await
     }
@@ -3349,7 +3365,7 @@ async fn main(spawner: Spawner) {
         // original firmware does.
         if startup_pending && codec::CODEC_READY.load(Ordering::Relaxed) {
             startup_pending = false;
-            SOUND_REQUEST.store(Sound::Startup.file(), Ordering::Relaxed);
+            SOUND_REQUEST.store(offline::startup_sound().file(), Ordering::Relaxed);
             STARTUP_SOUNDED.store(true, Ordering::Relaxed);
         }
 
@@ -3366,7 +3382,12 @@ async fn main(spawner: Spawner) {
         start_pending_sound(&mut board, &mut gates);
 
         // A restart the reducer asked for: a reset, a factory reset or setup.
-        let restart = RESTART.swap(RESTART_NONE, Ordering::Relaxed);
+        // After what the box is saying about it.
+        let restart = if ANNOUNCING.load(Ordering::Relaxed) {
+            RESTART_NONE
+        } else {
+            RESTART.swap(RESTART_NONE, Ordering::Relaxed)
+        };
         if restart != RESTART_NONE {
             if restart == RESTART_INTO_SETUP {
                 setup::request();

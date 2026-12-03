@@ -207,8 +207,11 @@ pub async fn run(
 /// Takes a function that makes the future rather than the future itself, and
 /// is never inlined. A future built by the caller is a temporary in the
 /// caller's stack frame, and that frame is `main`'s: its size counts against
-/// every boot, setup mode or not. Built here, it only occupies this frame,
-/// which exists only in setup mode.
+/// every boot, setup mode or not. Built here, it goes straight into `room`,
+/// as long as what the future is made from is small. A large argument, such
+/// as a mounted card, makes the compiler build the whole future in this
+/// frame and copy it, so the future builds anything large itself. The stack
+/// bound in `scripts/check-budget.sh` counts that copy.
 ///
 /// The borrow uses `room`'s lifetime, not `'static`, because the future
 /// captures the LED closure, which borrows `main`'s LED controller.

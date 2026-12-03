@@ -67,6 +67,7 @@ that Tonies' help pages explain:
 | the server answered with a fault | Meerkat |
 | the server has no story for the figure | Groundhog |
 | the download stopped part way | "The download has stopped too soon" |
+| [offline mode](#offline-mode) is on | Koala |
 
 ### Chapter skip
 
@@ -99,9 +100,20 @@ As on a stock box:
 | hold | the box |
 |---|---|
 | one ear for 3 s, no story playing | connects now and checks for an update, then plays the confirmation sound, or the cause's message from [When a story cannot be fetched](#when-a-story-cannot-be-fetched) |
-| both ears for 5 s | restarts into [setup mode](#changing-settings-without-an-sd-card-reader) |
-| both ears for 10 s, upside down, on battery | restarts, dropping settings changed at the serial console |
-| both ears for 10 s, upside down, on the charger | deletes `config.txt` and the stored WiFi key, then restarts into setup mode; stories and the CA stay |
+| one ear for 3 s, in setup mode | turns [offline mode](#offline-mode) on |
+| both ears for 5 s | turns offline mode off, then restarts into [setup mode](#changing-settings-without-an-sd-card-reader) |
+| both ears for 10 s, upside down, on battery | turns offline mode off and restarts, dropping settings changed at the serial console |
+| both ears for 10 s, upside down, on the charger | deletes `config.txt` and the stored WiFi key and turns offline mode off, then restarts into setup mode; stories and the CA stay |
+
+### Offline mode
+
+As on a stock box, offline mode keeps the box to its card and its radio off.
+Stories on the card play at once, without asking the server about them; a
+figure with nothing on the card gets Koala. The status light is white instead
+of green or cyan.
+
+The box keeps the mode on its card as `CACHE/OFFLINE.TXT`. The gestures above
+turn it on and off.
 
 ### Trusted CA on the SD card
 
@@ -138,11 +150,12 @@ teddiebox uses the light as follows:
 | red | fault, or battery about to run out |
 | cyan | idle and charging |
 | magenta | setup page running |
+| white | idle or playing in [offline mode](#offline-mode) |
 | off | standby |
 
 The light is steady. As on a stock box, a change shows at full brightness for
-three seconds; green and cyan then fade to `led_brightness`, and warnings stay
-fully lit.
+three seconds; green, cyan and white then fade to `led_brightness`, and
+warnings stay fully lit.
 
 If the firmware stops on a fault, the box restarts and, as a stock box does,
 blinks red for twenty seconds and sleeps. Press an ear to start it again.

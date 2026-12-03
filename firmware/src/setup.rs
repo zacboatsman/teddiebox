@@ -9,15 +9,16 @@ use core::sync::atomic::Ordering;
 use portable_atomic::AtomicU32;
 use teddiebox_core::setup_request;
 
+use embassy_futures::select::{select, Either};
 use embassy_time::{Duration, Timer};
-use esp_hal::gpio::{Level, Output, OutputConfig};
+use esp_hal::gpio::{Input, Level, Output, OutputConfig};
 use esp_hal::peripherals::{GPIO34, GPIO35, GPIO36, GPIO38, GPIO44, SPI2, UART0, WIFI};
 use esp_hal::spi::master::Spi;
 use teddiebox_board::{Gates, Rail};
 use teddiebox_core::{colour_for, LedState, FULL_BRIGHTNESS};
 
 use crate::pins::BoardPins;
-use crate::{audio, battery, led, net, portal, storage};
+use crate::{audio, battery, led, net, offline, portal, storage};
 
 /// A request for setup mode that survives the software reset between the
 /// `setup` command and the next boot. See [`setup_request`] for why only one
@@ -41,7 +42,8 @@ pub(crate) fn take_request() -> bool {
 }
 
 /// Starts the setup portal instead of the normal boot, when both ears are
-/// held at power-on or the console's `setup` command asked for it. Checked
+/// held at power-on or the console's `setup` command asked for it. `ears`
+/// are watched for stock's offline-mode gesture. Checked
 /// before `net` is started (the only other user of `p.WIFI`) and before the
 /// rest of the boot, because setup mode runs almost none of the tasks below:
 /// no decoder, codec, NFC or media loop.
@@ -63,6 +65,7 @@ pub(crate) async fn enter(
     wifi: WIFI<'static>,
     uart0: UART0<'static>,
     uart_rx: GPIO44<'static>,
+    ears: [&Input<'_>; 2],
 ) -> ! {
     // Nothing drains `INPUT_EVENTS` here: the reducer lives in the media
     // task and that is never spawned. Told now rather than discovered
@@ -89,50 +92,43 @@ pub(crate) async fn enter(
         }
     };
 
-    // Taken before the card is mounted, because the failure path below
-    // parks, which is an `await`: anything alive across it becomes part
-    // of this task's future, in `.bss`. Doing this first keeps the large
-    // `Mounted` out of the future.
+    // Taken first, because the failure path parks, which is an `await`:
+    // anything alive across it becomes part of this task's future, in
+    // `.bss`.
     let Some(scratch) = audio::take_scratch_bytes() else {
         esp_println::println!("teddiebox: portal cannot have the decode scratch — it is in use");
         paint(LedState::Error);
         portal::park().await
     };
 
-    // The access point starts even without a card: the page then says
-    // what is wrong, and only saving is refused. The console prints the
-    // exact reason.
-    let card = match Spi::new(spi2, storage::init_config()) {
-        Ok(spi) => {
-            let spi = spi.with_sck(sck).with_mosi(mosi).with_miso(miso);
-            let cs = Output::new(cs, Level::High, OutputConfig::default());
-            match storage::Mounted::open(spi, cs, esp_hal::delay::Delay::new()) {
-                Ok(card) => Some(card),
-                Err(reason) => {
-                    esp_println::println!("teddiebox: portal could not mount the card — {reason}");
-                    None
-                }
-            }
-        }
-        Err(_) => {
-            esp_println::println!("teddiebox: portal's SPI would not configure");
-            None
-        }
-    };
-
     let seed = net::seed();
 
-    // Setup mode reuses the decoder's scratch memory. `portal::run`'s
-    // future (socket buffers, the card and the radio's `StackResources`)
-    // is moved into `audio::SCRATCH`, which the
-    // decoder does not use in this mode, so only a pointer stays in this
-    // task's future. That keeps the stack as large as without the portal;
-    // `portal::place` has the numbers.
+    // Setup mode reuses the decoder's scratch memory. The portal's future
+    // (socket buffers, the card and the radio's `StackResources`) is placed
+    // in `audio::SCRATCH`, which the decoder does not use in this mode, so
+    // only a pointer stays in this task's future. That keeps the stack as
+    // large as without the portal; `portal::place` has the numbers.
     //
     // The scratch is taken through the same check the decoder uses, so
     // both can never have it at once.
-    let Some(portal) = portal::place(scratch, || {
-        portal::run(wifi, uart0, uart_rx, card, seed, paint)
+    //
+    // The ears are watched in the same future, for the same reason.
+    let Some(portal) = portal::place(scratch, move || {
+        serve(
+            CardBus {
+                spi2,
+                sck,
+                mosi,
+                miso,
+                cs,
+            },
+            wifi,
+            uart0,
+            uart_rx,
+            seed,
+            paint,
+            ears,
+        )
     }) else {
         // `place` has already printed what did not fit. Park rather than
         // reset: the ears may still be held, so a reset would come
@@ -140,4 +136,67 @@ pub(crate) async fn enter(
         portal::park().await
     };
     portal.await
+}
+
+/// The card's bus, before it is mounted.
+struct CardBus {
+    spi2: SPI2<'static>,
+    sck: GPIO35<'static>,
+    mosi: GPIO38<'static>,
+    miso: GPIO36<'static>,
+    cs: GPIO34<'static>,
+}
+
+/// The portal, with the ears watched beside it.
+///
+/// Mounts the card itself, so the mounted card is built where the future
+/// is. Handed in, it would be an argument of the future, and the compiler
+/// builds a future whose arguments are large on the stack first, then
+/// copies it.
+async fn serve(
+    bus: CardBus,
+    wifi: WIFI<'static>,
+    uart0: UART0<'static>,
+    uart_rx: GPIO44<'static>,
+    seed: u64,
+    paint: impl Fn(LedState),
+    ears: [&Input<'_>; 2],
+) -> ! {
+    let card = mount(bus);
+    match select(
+        portal::run(wifi, uart0, uart_rx, card, seed, paint),
+        offline::watch_ears(ears),
+    )
+    .await
+    {
+        Either::First(never) | Either::Second(never) => never,
+    }
+}
+
+/// The card, or `None` if it does not mount.
+///
+/// The access point starts even without a card: the page then says what is
+/// wrong, and only saving is refused. The console prints the exact reason.
+fn mount(bus: CardBus) -> Option<storage::Mounted> {
+    let Ok(spi) = Spi::new(bus.spi2, storage::init_config()) else {
+        esp_println::println!("teddiebox: portal's SPI would not configure");
+        return None;
+    };
+    let spi = spi
+        .with_sck(bus.sck)
+        .with_mosi(bus.mosi)
+        .with_miso(bus.miso);
+    let cs = Output::new(bus.cs, Level::High, OutputConfig::default());
+    match storage::Mounted::open(spi, cs, esp_hal::delay::Delay::new()) {
+        // A crash the run before left is written, as a normal boot writes
+        // it.
+        Ok(card) => {
+            crate::crash::write_pending(&card);
+            Some(card)
+        }
+        Err(reason) => {
+            esp_println::println!("teddiebox: portal could not mount the card — {reason}");
+            None
+        }
+    }
 }

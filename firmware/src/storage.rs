@@ -124,6 +124,9 @@ const CACHE_DIR: &str = "CACHE";
 /// The next place in the download order: see [`Mounted::next_order`].
 const ORDER_FILE: &str = "ORDER.TXT";
 
+/// There while offline mode is on: see [`Mounted::offline`].
+const OFFLINE_FILE: &str = "OFFLINE.TXT";
+
 /// Where the card's copy of the certificate authority lives.
 ///
 /// Holds only `TCCA.DER`; the box's own certificate and key are in stock's
@@ -526,6 +529,40 @@ impl Mounted {
         };
         let _ = self.volumes.close_dir(dir);
         deleted
+    }
+
+    /// Whether offline mode is on: `CACHE/OFFLINE.TXT` is there.
+    pub fn offline(&self) -> bool {
+        let Ok(cache) = self.volumes.open_dir(self.root, CACHE_DIR) else {
+            return false;
+        };
+        let found = self
+            .volumes
+            .find_directory_entry(cache, OFFLINE_FILE)
+            .is_ok();
+        let _ = self.volumes.close_dir(cache);
+        found
+    }
+
+    /// Turns offline mode on or off, by making or deleting
+    /// `CACHE/OFFLINE.TXT`.
+    pub fn set_offline(&self, on: bool) -> Result<(), &'static str> {
+        let cache = self.open_or_make_dir(self.root, CACHE_DIR)?;
+        let changed = if on {
+            self.volumes
+                .open_file_in_dir(cache, OFFLINE_FILE, Mode::ReadWriteCreateOrTruncate)
+                .map(|file| self.close_file(file))
+                .is_ok()
+        } else {
+            matches!(
+                self.volumes.delete_entry_in_dir(cache, OFFLINE_FILE),
+                Ok(()) | Err(embedded_sdmmc::Error::NotFound)
+            )
+        };
+        let _ = self.volumes.close_dir(cache);
+        changed
+            .then_some(())
+            .ok_or("the offline flag would not change")
     }
 
     /// The next place in the download order, from `CACHE/ORDER.TXT`, which
