@@ -1,9 +1,9 @@
-//! The box's short sounds for the ears, skips and seeks: the cues.
+//! The box's short sounds for the ears, skips, seeks and charger: the cues.
 //!
 //! Generated as they play rather than read from the card. The skip and volume
 //! cues' notes, lengths and envelope were measured from recordings of a stock
-//! box and confirmed by ear against them; the seek tones are stock
-//! firmware's.
+//! box and confirmed by ear against them; the seek and charger tones are
+//! stock firmware's.
 //!
 //! `no_std` has no `sin`, `cos` or `exp`, so each tone is a resonator (two
 //! multiplies per sample) started from short series for the few constants it
@@ -16,7 +16,7 @@ pub const SAMPLE_RATE_HZ: u32 = 48_000;
 /// a playing story, at every volume step: clearly heard, never startling.
 pub const CUE_PEAK: i16 = 16_384;
 
-/// A sound the box makes about a press or a tilt.
+/// A sound the box makes about a press, a tilt or the charger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cue {
     /// D5 then G5: the story moves on a chapter.
@@ -31,6 +31,8 @@ pub enum Cue {
     Rewind,
     /// Four rising notes: a tilt moves the story on.
     FastForward,
+    /// A short note, then a long one that fades: the charger was plugged in.
+    ChargerIn,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -48,12 +50,20 @@ enum Segment {
     Silence {
         frames: u32,
     },
+    /// A plain sine whose amplitude falls by `per_frame` each frame.
+    Fading {
+        hz: f32,
+        frames: u32,
+        per_frame: f32,
+    },
 }
 
 impl Segment {
     const fn frames(self) -> u32 {
         match self {
-            Segment::Beep { frames, .. } | Segment::Note { frames, .. } => frames,
+            Segment::Beep { frames, .. }
+            | Segment::Note { frames, .. }
+            | Segment::Fading { frames, .. } => frames,
             Segment::Silence { frames } => frames,
         }
     }
@@ -155,6 +165,23 @@ static FAST_FORWARD: [Segment; 4] = [
     },
 ];
 
+/// Stock firmware's tone 8: D5 for 95 ms, 5 ms apart, then A5 for 1.47 s
+/// while the beep's volume register steps down to its quietest, 60 dB
+/// evenly in decibels.
+static CHARGER_IN: [Segment; 3] = [
+    Segment::Beep {
+        hz: 587.0,
+        frames: 4_560,
+    },
+    Segment::Silence { frames: 240 },
+    Segment::Fading {
+        hz: 880.0,
+        frames: 70_560,
+        // e^(ln(10^-3) / 70,560): 60 dB over the note.
+        per_frame: 0.999_902_1,
+    },
+];
+
 /// The skip notes' 2nd and 3rd harmonics: −26 dB and −42 dB.
 const SECOND_HARMONIC: f32 = 0.050_12;
 const THIRD_HARMONIC: f32 = 0.007_94;
@@ -176,6 +203,7 @@ impl Cue {
             Cue::VolumeLimit => &VOLUME_LIMIT,
             Cue::Rewind => &REWIND,
             Cue::FastForward => &FAST_FORWARD,
+            Cue::ChargerIn => &CHARGER_IN,
         }
     }
 
@@ -186,7 +214,8 @@ impl Cue {
             | Cue::SkipBack
             | Cue::VolumeUp
             | Cue::VolumeDown
-            | Cue::VolumeLimit => CUE_PEAK,
+            | Cue::VolumeLimit
+            | Cue::ChargerIn => CUE_PEAK,
         }
     }
 
@@ -220,6 +249,7 @@ impl Cue {
             Cue::VolumeLimit => 5,
             Cue::Rewind => 6,
             Cue::FastForward => 7,
+            Cue::ChargerIn => 8,
         }
     }
 
@@ -233,6 +263,7 @@ impl Cue {
             5 => Some(Cue::VolumeLimit),
             6 => Some(Cue::Rewind),
             7 => Some(Cue::FastForward),
+            8 => Some(Cue::ChargerIn),
             _ => None,
         }
     }
@@ -291,7 +322,7 @@ impl CueSamples {
         self.frame = 0;
         self.fade = 1.0;
         self.tones = match segment {
-            Segment::Beep { hz, .. } | Segment::Note { hz, .. } => {
+            Segment::Beep { hz, .. } | Segment::Note { hz, .. } | Segment::Fading { hz, .. } => {
                 let step = 2.0 * core::f32::consts::PI * hz / SAMPLE_RATE_HZ as f32;
                 [
                     Resonator::new(step),
@@ -315,6 +346,13 @@ impl CueSamples {
         let level = match segment {
             Segment::Silence { .. } => 0.0,
             Segment::Beep { frames, .. } => self.tones[0].next() * edge(n, frames),
+            Segment::Fading {
+                frames, per_frame, ..
+            } => {
+                let level = self.tones[0].next() * self.fade * edge(n, frames);
+                self.fade *= per_frame;
+                level
+            }
             Segment::Note { frames, .. } => {
                 let wave = self.tones[0].next()
                     + SECOND_HARMONIC * self.tones[1].next()
@@ -395,7 +433,7 @@ mod tests {
 
     use super::*;
 
-    const ALL: [Cue; 7] = [
+    const ALL: [Cue; 8] = [
         Cue::SkipForward,
         Cue::SkipBack,
         Cue::VolumeUp,
@@ -403,6 +441,7 @@ mod tests {
         Cue::VolumeLimit,
         Cue::Rewind,
         Cue::FastForward,
+        Cue::ChargerIn,
     ];
 
     /// The whole cue, as the left channel.
@@ -477,8 +516,41 @@ mod tests {
                 (Cue::VolumeLimit, 3_360),
                 (Cue::Rewind, 19_200),
                 (Cue::FastForward, 19_200),
+                (Cue::ChargerIn, 75_360),
             ]
         );
+    }
+
+    /// Stock firmware's tone 8: D5 for 95 ms, 5 ms
+    /// of silence, then A5 for 1.47 s.
+    #[test]
+    fn the_charger_tone_is_d5_then_a5() {
+        // Given
+        let cue = Cue::ChargerIn;
+
+        // When
+        let s = render(cue);
+
+        // Then
+        assert_pitch(&s[..4_560], 587.0);
+        assert!(s[4_560..4_800].iter().all(|&x| x == 0), "the gap is silent");
+        assert_pitch(&s[4_800..4_800 + 4_800], 880.0);
+    }
+
+    /// Stock lowers the beep's volume register step by step to its quietest
+    /// over the note: 60 dB, evenly in decibels.
+    #[test]
+    fn the_charger_tones_second_note_fades_by_60_db() {
+        // Given
+        let s = render(Cue::ChargerIn);
+        let note = &s[4_800..];
+
+        // When
+        let (start, end) = (peak(&note[..4_800]), peak(&note[note.len() - 4_800..]));
+
+        // Then
+        assert!(start >= 15_564, "starts at the peak: {start}");
+        assert!(end <= 40, "ends near silence: {end}");
     }
 
     /// As stock firmware plays them: tone 5 falls through 932, 880, 831 and
@@ -836,6 +908,7 @@ mod tests {
                 (Cue::VolumeLimit, 5),
                 (Cue::Rewind, 6),
                 (Cue::FastForward, 7),
+                (Cue::ChargerIn, 8),
             ]
         );
     }
@@ -856,7 +929,7 @@ mod tests {
     #[test]
     fn a_byte_that_names_no_cue_is_refused() {
         // Given
-        let strays = [0, 8];
+        let strays = [0, 9];
 
         // When
         let cues = strays.map(Cue::from_code);
