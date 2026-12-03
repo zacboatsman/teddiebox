@@ -896,8 +896,9 @@ static STAY_AWAKE: AtomicBool = AtomicBool::new(false);
 /// disappear during a measurement. Reset to on at every boot.
 static AUTO_SLEEP: AtomicBool = AtomicBool::new(true);
 
-/// Takes the wake line, arms it, and enters deep sleep. Returns only on
-/// failure, and then the box is still awake and still dark.
+/// Takes the wake line and the charger's pin, arms them, and enters deep
+/// sleep. Returns only on failure, and then the box is still awake and still
+/// dark.
 ///
 /// The caller has already turned off sound and lights.
 async fn sleep_now(lpwr: &mut Option<LPWR<'static>>) -> Result<(), &'static str> {
@@ -913,6 +914,21 @@ async fn sleep_now(lpwr: &mut Option<LPWR<'static>>) -> Result<(), &'static str>
     let Some(mut wake) = held else {
         return Err("the wake line never arrived");
     };
+    // Without it the box still wakes on the ears; only the charger would not
+    // wake it.
+    let mut charger = None;
+    for _ in 0..40 {
+        charger = critical_section::with(|cs| battery::CHARGER_LINE.borrow_ref_mut(cs).take());
+        if charger.is_some() {
+            break;
+        }
+        Timer::after(Duration::from_millis(5)).await;
+    }
+    if charger.is_none() {
+        esp_println::println!(
+            "teddiebox: the charger line never arrived — waking on the ears only"
+        );
+    }
 
     // A held ear keeps the line at its wake level, which would end the sleep
     // at once, so wait for it to be released. Limited to ten seconds; longer
@@ -926,10 +942,10 @@ async fn sleep_now(lpwr: &mut Option<LPWR<'static>>) -> Result<(), &'static str>
 
     // Printed before arming: the message needs time to leave the UART, and
     // an ear press during that wait must not happen while the wake is armed.
-    esp_println::println!("teddiebox: sleeping — press an ear to wake");
+    esp_println::println!("teddiebox: sleeping — press an ear or plug the charger to wake");
     Timer::after(Duration::from_millis(50)).await;
 
-    let outcome = sleep::arm(&mut wake).and_then(|()| {
+    let outcome = sleep::arm(&mut wake, charger.as_mut()).and_then(|()| {
         lpwr.take()
             .ok_or("the low-power peripheral has already been taken")
     });
@@ -938,6 +954,9 @@ async fn sleep_now(lpwr: &mut Option<LPWR<'static>>) -> Result<(), &'static str>
         Err(reason) => {
             critical_section::with(|cs| {
                 inputs::WAKE_LINE.borrow_ref_mut(cs).replace(wake);
+                if let Some(charger) = charger {
+                    battery::CHARGER_LINE.borrow_ref_mut(cs).replace(charger);
+                }
             });
             Err(reason)
         }

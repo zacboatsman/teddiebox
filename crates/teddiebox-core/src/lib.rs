@@ -347,13 +347,10 @@ impl Core {
     /// Whether the box is busy with anything.
     ///
     /// A download counts: a whole story takes longer to download than the
-    /// idle timeout.
-    ///
-    /// Charging counts because the charger cannot wake the box, so a box
-    /// parked while plugged in could not be woken by it.
+    /// idle timeout. Charging does not: the charger wakes the box, so a box
+    /// on it sleeps when idle, as on stock.
     fn in_use(&self) -> bool {
-        self.charging
-            || self.externally_in_use
+        self.externally_in_use
             || matches!(
                 self.playback.kind(),
                 PlaybackKind::Playing | PlaybackKind::Fetching
@@ -625,8 +622,15 @@ impl Core {
     /// Plugging in clears a low battery and plays the charger tone, as stock
     /// firmware does. Unplugging is judged by the next battery reading,
     /// which [`BatterySampler`] takes at once.
+    ///
+    /// A change is activity, as a press is; the reading every two seconds is
+    /// not.
     fn handle_charger(&mut self, on: bool, actions: &mut Actions) {
-        let plugged_in = on && !self.charging && self.charger_seen;
+        let changed = on != self.charging && self.charger_seen;
+        let plugged_in = changed && on;
+        if changed {
+            self.last_activity = self.last_tick;
+        }
         self.charging = on;
         self.charger_seen = true;
         if plugged_in {
@@ -1277,10 +1281,10 @@ mod tests {
         ));
     }
 
-    /// The charger cannot wake the box, so a box parked while charging
-    /// overnight could not be woken by it.
+    /// The charger wakes the box, so a box on it sleeps when idle, as on
+    /// stock.
     #[test]
-    fn a_charging_box_does_not_park_itself() {
+    fn a_charging_box_parks_itself_when_idle_too() {
         // Given
         let mut c = core();
         c.handle(Event::Tick(0), &Index);
@@ -1290,33 +1294,25 @@ mod tests {
         let actions = c.handle(Event::Tick(IDLE_MS + 1), &Index);
 
         // Then
-        assert!(!contains(&actions, Action::PowerOff(PowerOffReason::Idle)));
+        assert!(contains(&actions, Action::PowerOff(PowerOffReason::Idle)));
     }
 
-    /// Unplugging the charger is not activity, but it starts the idle
-    /// countdown, because charging kept the box in use until then.
+    /// The reading every two seconds is not activity, but a change is.
     #[test]
-    fn unplugging_the_charger_starts_the_countdown() {
-        // Given: an hour on the charger, then unplugged
+    fn plugging_the_charger_in_restarts_the_countdown() {
+        // Given: off the charger since boot
         let mut c = core();
         c.handle(Event::Tick(0), &Index);
-        c.handle(Event::Charger(true), &Index);
-        c.handle(Event::Tick(60 * 60 * 1_000), &Index);
+        c.handle(Event::Charger(false), &Index);
+        c.handle(Event::Tick(4 * 60 * 1_000), &Index);
         c.handle(Event::Charger(false), &Index);
 
-        // When
-        let a_second_later = c.handle(Event::Tick(60 * 60 * 1_000 + 1_000), &Index);
-        let a_timeout_later = c.handle(Event::Tick(65 * 60 * 1_000 + 1), &Index);
+        // When: plugged in a minute before the timeout
+        c.handle(Event::Charger(true), &Index);
+        let actions = c.handle(Event::Tick(IDLE_MS + 1), &Index);
 
         // Then
-        assert!(!contains(
-            &a_second_later,
-            Action::PowerOff(PowerOffReason::Idle)
-        ));
-        assert!(contains(
-            &a_timeout_later,
-            Action::PowerOff(PowerOffReason::Idle)
-        ));
+        assert!(!contains(&actions, Action::PowerOff(PowerOffReason::Idle)));
     }
 
     #[test]

@@ -4,14 +4,18 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
+use core::cell::RefCell;
+
+use critical_section::Mutex as CsMutex;
 use embassy_time::{Duration, Instant, Timer};
 use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcPin};
+use esp_hal::gpio::{Input, InputConfig};
 use esp_hal::peripherals::{ADC1, GPIO8, GPIO9};
 use teddiebox_core::battery::pack_mv;
 use teddiebox_core::power;
 use teddiebox_core::{BatteryConfig, BatterySampler, Event};
 
-use crate::inputs::INPUT_EVENTS;
+use crate::inputs::{INPUT_EVENTS, SLEEP_WANTED};
 use crate::nfc::FIELD_IN_USE;
 use crate::{park_task, BENCH, PARKED};
 
@@ -47,6 +51,13 @@ pub(crate) async fn sense(
         // Nothing to do for the rest of this power-on: see `PARKED`.
         if PARKED.load(Ordering::Relaxed) {
             park_task().await;
+        }
+
+        // The sleep code wakes on the charger too. Hand its pin over, then
+        // park rather than return: a returning task drops its pin, which
+        // would leave the pad in the wrong state for sleep.
+        if SLEEP_WANTED.load(Ordering::Relaxed) {
+            break;
         }
 
         let charger_raw = adc.read_blocking(&mut charger);
@@ -122,7 +133,22 @@ pub(crate) async fn sense(
 
         Timer::after(SAMPLE_EVERY).await;
     }
+
+    // Read as a level, with no pull, as stock firmware reads it.
+    let line = Input::new(charger.pin, InputConfig::default());
+    critical_section::with(|cs| {
+        CHARGER_LINE.borrow_ref_mut(cs).replace(line);
+    });
+    park_task().await;
 }
+
+/// Where the charger's pin waits for the sleep code, as
+/// [`crate::inputs::WAKE_LINE`] waits for it.
+///
+/// [`crate::sleep_now`] puts it back if sleep fails, so `sleep` can be tried
+/// again.
+pub(crate) static CHARGER_LINE: CsMutex<RefCell<Option<Input<'static>>>> =
+    CsMutex::new(RefCell::new(None));
 
 /// Whether the charger was plugged in at the most recent sample.
 static CHARGING: AtomicBool = AtomicBool::new(false);
