@@ -218,38 +218,6 @@ pub const fn dac_reset(held: bool) -> PinLevel {
     }
 }
 
-/// An axis of the accelerometer, named in this module's own terms.
-///
-/// Not the driver's type, so this crate does not depend on the driver. The
-/// firmware converts between the two.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Axis {
-    X,
-    Y,
-    Z,
-}
-
-/// Which side of the box a click on `axis` means, if any.
-///
-/// **Y, positive for the box's left.** Measured with the accelerometer at
-/// 400 Hz: five slaps on the left gave `Y+` four times, five on the right gave
-/// `Y-` three times. Y is the only axis whose sign follows the side.
-///
-/// X and Z are not slaps. X is vertical when the box stands upright, so an X
-/// click is the box being put down. Z gave `Z-` on both sides, so it shows how
-/// hard the box was hit, not where.
-///
-/// At 50 Hz the side could not be detected: the impact and the box rocking
-/// afterwards blurred together, and the same side gave both signs. The sample
-/// rate matters more than the threshold.
-pub const fn side_for_click(axis: Axis, negative: bool) -> Option<Side> {
-    match axis {
-        Axis::Y if negative => Some(Side::Right),
-        Axis::Y => Some(Side::Left),
-        Axis::X | Axis::Z => None,
-    }
-}
-
 /// The samples a slap is decided from: the accelerometer's whole FIFO.
 pub const SLAP_WINDOW: usize = 32;
 
@@ -591,37 +559,5 @@ mod tests {
                 },
             ]
         );
-    }
-
-    /// Measured: a slap on the left gives `Y+`, on the right `Y-`.
-    #[test]
-    fn a_slap_on_y_picks_a_side_by_its_sign() {
-        // Given
-        let (positive, negative) = (false, true);
-
-        // When
-        let sides = [positive, negative].map(|sign| side_for_click(Axis::Y, sign));
-
-        // Then
-        assert_eq!(sides, [Some(Side::Left), Some(Side::Right)]);
-    }
-
-    /// X is vertical when the box stands upright, so an X click is the box
-    /// being put down. Z has the same sign on both sides. Neither is a slap.
-    #[test]
-    fn a_click_on_another_axis_is_not_a_slap() {
-        // Given
-        let clicks = [
-            (Axis::X, false),
-            (Axis::X, true),
-            (Axis::Z, false),
-            (Axis::Z, true),
-        ];
-
-        // When
-        let sides = clicks.map(|(axis, negative)| side_for_click(axis, negative));
-
-        // Then
-        assert_eq!(sides, [None; 4]);
     }
 }

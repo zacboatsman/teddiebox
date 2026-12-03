@@ -915,7 +915,7 @@ mod tests {
     }
 
     /// The larger ear is on the box's right, and right goes forward, like a
-    /// slap on that side. See `teddiebox_board::side_for_click`. The skip
+    /// slap on that side. See `teddiebox_board::slap_side`. The skip
     /// happens while the ear is still held: waiting for the release makes the
     /// box feel unresponsive.
     #[test]

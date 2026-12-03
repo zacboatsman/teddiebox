@@ -2849,13 +2849,17 @@ fn bring_up_i2c_bus(
     sda: esp_hal::peripherals::GPIO5<'static>,
     scl: esp_hal::peripherals::GPIO6<'static>,
     reset: esp_hal::peripherals::GPIO26<'static>,
+    accel_irq: esp_hal::peripherals::GPIO14<'static>,
 ) {
     match I2c::new(i2c0, I2cConfig::default()) {
         Ok(i2c) => {
             let mut i2c = i2c.with_sda(sda).with_scl(scl);
             i2c_bus::scan_i2c(&mut i2c);
             let reset = Output::new(reset, Level::Low, OutputConfig::default());
-            spawner.spawn(i2c_bus::i2c_bus(i2c, reset).unwrap());
+            // The accelerometer drives INT1 both ways; the pull-down only
+            // keeps the line low on a board without one.
+            let accel_irq = Input::new(accel_irq, InputConfig::default().with_pull(Pull::Down));
+            spawner.spawn(i2c_bus::i2c_bus(i2c, reset, accel_irq).unwrap());
         }
         Err(_) => esp_println::println!("teddiebox: I2C would not configure"),
     }
@@ -3083,7 +3087,7 @@ async fn main(spawner: Spawner) {
 
     // The codec and the accelerometer are on the rail switched on above, so
     // scan the bus only now.
-    bring_up_i2c_bus(spawner, p.I2C0, p.GPIO5, p.GPIO6, p.GPIO26);
+    bring_up_i2c_bus(spawner, p.I2C0, p.GPIO5, p.GPIO6, p.GPIO26, p.GPIO14);
 
     // The LEDC peripheral holds the colour, so this loop only has to update
     // it often enough that a change shows promptly.
