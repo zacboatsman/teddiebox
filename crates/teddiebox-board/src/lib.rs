@@ -119,6 +119,7 @@ impl Gates {
             Colour::Orange => (true, true, false),
             Colour::Cyan => (false, true, true),
             Colour::Magenta => (true, false, true),
+            Colour::White => (true, true, true),
         };
 
         Ok([
@@ -194,6 +195,9 @@ pub enum Colour {
     Cyan,
     /// Red and blue together. Used only for setup mode.
     Magenta,
+    /// All three channels: the nearest this LED comes to stock's light blue
+    /// for offline mode (`0x90ffff`).
+    White,
 }
 
 /// The rail feeding the requested peripheral is off.
@@ -537,6 +541,7 @@ mod tests {
             Colour::Orange,
             Colour::Cyan,
             Colour::Magenta,
+            Colour::White,
         ];
 
         // When
@@ -558,6 +563,7 @@ mod tests {
                 (Colour::Orange, [(19, true), (18, true), (17, false)]),
                 (Colour::Cyan, [(19, false), (18, true), (17, true)]),
                 (Colour::Magenta, [(19, true), (18, false), (17, true)]),
+                (Colour::White, [(19, true), (18, true), (17, true)]),
             ]
         );
     }

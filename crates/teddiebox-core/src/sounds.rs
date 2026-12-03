@@ -117,6 +117,13 @@ pub enum Sound {
     SecureConnectionFailed,
     /// Codeword Elephant: joining the network failed.
     JoinFailed,
+    /// "You've put me in offline mode."
+    OfflineOn,
+    /// "You've put me back online."
+    BackOnline,
+    /// "I'm offline at the moment", codeword Koala: a figure with no story on
+    /// the card, or "connect now", while offline mode is on.
+    Offline,
 }
 
 impl Sound {
@@ -126,6 +133,7 @@ impl Sound {
             crate::Prompt::Startup => Self::Startup,
             crate::Prompt::BatteryLow => Self::BatteryLow,
             crate::Prompt::BatteryCritical => Self::BatteryCritical,
+            crate::Prompt::BackOnline => Self::BackOnline,
             crate::Prompt::Unavailable(why) => Self::for_unavailable(why),
         }
     }
@@ -143,6 +151,7 @@ impl Sound {
             Unavailable::ServerError => Self::ServerError,
             Unavailable::NoContent => Self::NoStory,
             Unavailable::Interrupted => Self::DownloadStopped,
+            Unavailable::Offline => Self::Offline,
         }
     }
 
@@ -163,6 +172,9 @@ impl Sound {
             Self::ServerError => 0x0000_0016,
             Self::SecureConnectionFailed => 0x0000_0017,
             Self::JoinFailed => 0x0000_0018,
+            Self::OfflineOn => 0x0000_0007,
+            Self::BackOnline => 0x0000_0008,
+            Self::Offline => 0x0000_000A,
         }
     }
 }
@@ -193,6 +205,9 @@ mod tests {
             Sound::ServerError,
             Sound::SecureConnectionFailed,
             Sound::JoinFailed,
+            Sound::OfflineOn,
+            Sound::BackOnline,
+            Sound::Offline,
         ];
 
         // When
@@ -218,6 +233,9 @@ mod tests {
                 (Sound::ServerError, 0x0000_0016),
                 (Sound::SecureConnectionFailed, 0x0000_0017),
                 (Sound::JoinFailed, 0x0000_0018),
+                (Sound::OfflineOn, 0x0000_0007),
+                (Sound::BackOnline, 0x0000_0008),
+                (Sound::Offline, 0x0000_000A),
             ]
         );
     }
@@ -243,6 +261,9 @@ mod tests {
             Sound::ServerError,
             Sound::SecureConnectionFailed,
             Sound::JoinFailed,
+            Sound::OfflineOn,
+            Sound::BackOnline,
+            Sound::Offline,
         ];
 
         // When
@@ -321,7 +342,12 @@ mod tests {
     #[test]
     fn each_prompt_maps_to_its_file() {
         // Given
-        let prompts = [Prompt::Startup, Prompt::BatteryLow, Prompt::BatteryCritical];
+        let prompts = [
+            Prompt::Startup,
+            Prompt::BatteryLow,
+            Prompt::BatteryCritical,
+            Prompt::BackOnline,
+        ];
 
         // When
         let sounds = prompts.map(|prompt| (prompt, Sound::for_prompt(prompt)));
@@ -333,6 +359,7 @@ mod tests {
                 (Prompt::Startup, Sound::Startup),
                 (Prompt::BatteryLow, Sound::BatteryLow),
                 (Prompt::BatteryCritical, Sound::BatteryCritical),
+                (Prompt::BackOnline, Sound::BackOnline),
             ]
         );
     }
@@ -351,6 +378,7 @@ mod tests {
             Unavailable::ServerError,
             Unavailable::NoContent,
             Unavailable::Interrupted,
+            Unavailable::Offline,
         ];
 
         // When
@@ -369,6 +397,7 @@ mod tests {
                 (Unavailable::ServerError, 0x0000_0016),       // Meerkat
                 (Unavailable::NoContent, 0x0000_0012),         // Groundhog
                 (Unavailable::Interrupted, 0x0000_000F),       // stopped too soon
+                (Unavailable::Offline, 0x0000_000A),           // Koala
             ]
         );
     }

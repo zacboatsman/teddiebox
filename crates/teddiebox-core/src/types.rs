@@ -93,11 +93,13 @@ pub enum LedState {
     /// Uses a colour no other state uses, so it is obvious the box is not
     /// going to play.
     Setup,
+    /// Idle or playing with offline mode on, in place of green.
+    Offline,
 }
 
 impl LedState {
     /// Every state, so a test can check the round trip below for all of them.
-    pub const ALL: [LedState; 10] = [
+    pub const ALL: [LedState; 11] = [
         LedState::Off,
         LedState::Booting,
         LedState::Ready,
@@ -108,6 +110,7 @@ impl LedState {
         LedState::BatteryCritical,
         LedState::Error,
         LedState::Setup,
+        LedState::Offline,
     ];
 
     /// The byte that carries this state between tasks.
@@ -128,6 +131,7 @@ impl LedState {
             LedState::BatteryCritical => 7,
             LedState::Error => 8,
             LedState::Setup => 9,
+            LedState::Offline => 10,
         }
     }
 
@@ -144,6 +148,7 @@ impl LedState {
             7 => Some(LedState::BatteryCritical),
             8 => Some(LedState::Error),
             9 => Some(LedState::Setup),
+            10 => Some(LedState::Offline),
             _ => None,
         }
     }
@@ -162,6 +167,8 @@ pub enum Prompt {
     /// Unlike [`Prompt::BatteryLow`], which is only a warning, this announces
     /// that the box is shutting down.
     BatteryCritical,
+    /// Offline mode is off again.
+    BackOnline,
 }
 
 /// Why the box is powering off.

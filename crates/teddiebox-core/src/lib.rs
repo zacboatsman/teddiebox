@@ -100,6 +100,8 @@ pub enum Event {
     /// The box turned upside down, or back. From the accelerometer, as stock
     /// firmware decides it.
     UpsideDown(bool),
+    /// Whether offline mode is on, as the card records it at boot.
+    Offline(bool),
 }
 
 /// Everything the firmware may be asked to do.
@@ -155,6 +157,8 @@ pub enum Action {
     PowerOff(PowerOffReason),
     /// Restart into the setup portal.
     EnterSetup,
+    /// Turn offline mode off.
+    GoOnline,
     /// Join the network now and check for what is new.
     ConnectNow,
     /// Put the box's own settings back to their defaults.
@@ -209,6 +213,8 @@ pub struct Core {
     /// The gestures this press has given; see [`gesture`].
     holds: Holds,
     upside_down: bool,
+    /// Stock's offline mode: the box does not use the network.
+    offline: bool,
     led: LedState,
     last_activity: Millis,
     last_tick: Millis,
@@ -285,6 +291,7 @@ impl Core {
             ear_spent: [false, false],
             holds: Holds::new(),
             upside_down: false,
+            offline: false,
             ears_skip: true,
             led: LedState::Booting,
             last_activity: 0,
@@ -410,7 +417,8 @@ impl Core {
             | Event::Battery { .. }
             | Event::Charger(_)
             | Event::VolumeLimits { .. }
-            | Event::UpsideDown(_) => self.last_tick,
+            | Event::UpsideDown(_)
+            | Event::Offline(_) => self.last_tick,
         }
     }
 
@@ -437,7 +445,8 @@ impl Core {
             Event::Battery { .. }
             | Event::Charger(_)
             | Event::VolumeLimits { .. }
-            | Event::UpsideDown(_) => {}
+            | Event::UpsideDown(_)
+            | Event::Offline(_) => {}
         }
     }
 
@@ -470,6 +479,7 @@ impl Core {
             }
 
             Event::UpsideDown(upside_down) => self.upside_down = upside_down,
+            Event::Offline(offline) => self.offline = offline,
 
             Event::EarDown(ear, at) => self.handle_ear_down(ear, at),
             // A hold skips a chapter while the ear is still down. Only one
@@ -477,7 +487,12 @@ impl Core {
             Event::EarHeld(ear, at) => return self.handle_ear_held(ear, at, actions),
             Event::EarUp(ear, _) => return self.handle_ear_up(ear, actions),
 
-            Event::TagPresent(tag) => extend(actions, self.playback.on_tag_present(tag, index)),
+            Event::TagPresent(tag) => {
+                extend(
+                    actions,
+                    self.playback.on_tag_present(tag, index, self.offline),
+                );
+            }
             Event::TagAbsent => extend(actions, self.playback.on_tag_absent()),
             Event::ContentReady(tag) => {
                 extend(actions, self.playback.on_content_ready(tag, index));
@@ -518,20 +533,37 @@ impl Core {
     }
 
     /// As stock firmware acts on them. Holding one ear connects now only while
-    /// nothing plays, as on stock. The ears the gesture used change no volume
-    /// when let go.
+    /// nothing plays, and offline says it cannot; entering setup turns offline
+    /// mode off first. The ears the gesture used change no volume when let go.
     fn handle_gesture(&mut self, gesture: Gesture, actions: &mut Actions) {
-        let action = match gesture {
+        match gesture {
             Gesture::OneEar if self.playback.kind() == PlaybackKind::Playing => return,
-            Gesture::OneEar => Action::ConnectNow,
-            Gesture::BothEars => Action::EnterSetup,
-            Gesture::BothEarsUpsideDown if self.charging => Action::FactoryReset,
-            Gesture::BothEarsUpsideDown => Action::ResetSettings,
-        };
+            Gesture::OneEar if self.offline => {
+                let _ = actions.push(Action::PlayPrompt(Prompt::Unavailable(
+                    Unavailable::Offline,
+                )));
+            }
+            Gesture::OneEar => {
+                let _ = actions.push(Action::ConnectNow);
+            }
+            Gesture::BothEars => {
+                if self.offline {
+                    self.offline = false;
+                    let _ = actions.push(Action::GoOnline);
+                    let _ = actions.push(Action::PlayPrompt(Prompt::BackOnline));
+                }
+                let _ = actions.push(Action::EnterSetup);
+            }
+            Gesture::BothEarsUpsideDown if self.charging => {
+                let _ = actions.push(Action::FactoryReset);
+            }
+            Gesture::BothEarsUpsideDown => {
+                let _ = actions.push(Action::ResetSettings);
+            }
+        }
         for (spent, down) in self.ear_spent.iter_mut().zip(self.ear_down) {
             *spent |= down.is_some();
         }
-        let _ = actions.push(action);
     }
 
     /// Returns `false` if skipping is off, or the ear was already released or
@@ -695,7 +727,12 @@ impl Core {
 
     /// Appends a `SetLed` action when the indicator should change.
     fn refresh_led(&mut self, actions: &mut Actions) {
-        let want = led_for(self.playback.kind(), self.battery.level(), self.charging);
+        let want = led_for(
+            self.playback.kind(),
+            self.battery.level(),
+            self.charging,
+            self.offline,
+        );
         if want != self.led {
             self.led = want;
             let _ = actions.push(Action::SetLed(want));
@@ -1175,6 +1212,63 @@ mod tests {
 
         // Then
         assert!(!contains(&actions, Action::ConnectNow), "{actions:?}");
+    }
+
+    /// Stock's LED pattern 0x1f and Koala.
+    #[test]
+    fn one_ear_held_offline_says_the_box_is_offline() {
+        // Given
+        let mut c = core();
+        c.handle(Event::Offline(true), &Index);
+
+        // When
+        let actions = held_until(&mut c, &[Ear::Smaller], 1_000, 4_100);
+
+        // Then
+        assert!(!contains(&actions, Action::ConnectNow), "{actions:?}");
+        assert!(
+            contains(
+                &actions,
+                Action::PlayPrompt(Prompt::Unavailable(Unavailable::Offline))
+            ),
+            "{actions:?}"
+        );
+    }
+
+    /// Stock's "You've put me back online", before setup.
+    #[test]
+    fn both_ears_held_offline_go_online_then_enter_setup() {
+        // Given
+        let mut c = core();
+        c.handle(Event::Offline(true), &Index);
+
+        // When
+        let actions = held_until(&mut c, &[Ear::Larger, Ear::Smaller], 1_000, 6_100);
+
+        // Then
+        let wanted = [
+            Action::GoOnline,
+            Action::PlayPrompt(Prompt::BackOnline),
+            Action::EnterSetup,
+        ];
+        let at = wanted.map(|action| actions.iter().position(|&a| a == action));
+        assert!(at.iter().all(Option::is_some), "{actions:?}");
+        assert!(at.is_sorted(), "{actions:?}");
+    }
+
+    #[test]
+    fn offline_mode_shows_its_own_colour() {
+        // Given
+        let mut c = core();
+
+        // When
+        let actions = c.handle(Event::Offline(true), &Index);
+
+        // Then
+        assert!(
+            contains(&actions, Action::SetLed(LedState::Offline)),
+            "{actions:?}"
+        );
     }
 
     #[test]
