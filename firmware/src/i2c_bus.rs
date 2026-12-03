@@ -15,7 +15,9 @@ use teddiebox_core::i2c as bus;
 
 use crate::codec::{self, Codec, Served};
 use crate::motion::{self, Motion};
-use crate::{park_task, PARKED};
+use teddiebox_core::supervisor::Task;
+
+use crate::{park_task, watchdog, PARKED};
 
 /// The bus every codec and accelerometer call runs over.
 pub(crate) type Bus = I2c<'static, esp_hal::Blocking>;
@@ -43,6 +45,7 @@ pub(crate) async fn i2c_bus(
         if PARKED.load(Ordering::Relaxed) {
             park_task().await;
         }
+        watchdog::beat(Task::Bus);
 
         match codec.serve() {
             Served::One => continue,

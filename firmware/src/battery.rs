@@ -13,11 +13,12 @@ use esp_hal::gpio::{Input, InputConfig};
 use esp_hal::peripherals::{ADC1, GPIO8, GPIO9};
 use teddiebox_core::battery::pack_mv;
 use teddiebox_core::power;
+use teddiebox_core::supervisor::Task;
 use teddiebox_core::{BatteryConfig, BatterySampler, Event};
 
 use crate::inputs::{INPUT_EVENTS, SLEEP_WANTED};
 use crate::nfc::FIELD_IN_USE;
-use crate::{park_task, BENCH, PARKED};
+use crate::{park_task, watchdog, BENCH, PARKED};
 
 /// Set when the box is in setup mode (the portal) instead of normal
 /// operation.
@@ -52,6 +53,7 @@ pub(crate) async fn sense(
         if PARKED.load(Ordering::Relaxed) {
             park_task().await;
         }
+        watchdog::beat(Task::Battery);
 
         // The sleep code wakes on the charger too. Hand its pin over, then
         // park rather than return: a returning task drops its pin, which

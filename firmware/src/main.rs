@@ -26,6 +26,7 @@ mod stack;
 mod storage;
 mod tls;
 mod update;
+mod watchdog;
 mod wifikey;
 
 use core::cell::RefCell;
@@ -65,6 +66,7 @@ use teddiebox_core::plate::{Placed, Settlement};
 use teddiebox_core::position::{self, MAX_POSITION};
 use teddiebox_core::power;
 use teddiebox_core::sounds::{Language, Sound};
+use teddiebox_core::supervisor::Task;
 use teddiebox_core::tone;
 
 use teddiebox_core::{brightness, LedBrightness, FULL_BRIGHTNESS};
@@ -1479,6 +1481,9 @@ fn feed_tick(
     token: Option<[u8; 32]>,
     last_fed: &mut u64,
 ) {
+    // Called once per frame while a story plays, which keeps the media task
+    // inside one call for up to half an hour.
+    watchdog::beat(Task::Media);
     let now = Instant::now().as_millis();
     if now.saturating_sub(*last_fed) >= 1_000 {
         *last_fed = now;
@@ -1970,6 +1975,7 @@ async fn media(
         if PARKED.load(Ordering::Relaxed) {
             park_task().await;
         }
+        watchdog::beat(Task::Media);
 
         // Events are handled before the request is read, so a `Play` decided
         // here starts in the same pass.
@@ -2893,6 +2899,7 @@ async fn shut_down(
     gates: &mut Gates,
     rgb: Option<&led::Rgb<'_>>,
     lpwr: &mut Option<LPWR<'static>>,
+    watchdog: &mut watchdog::Watchdog,
 ) {
     // Last chance to save the position. Ask the media task and wait, but
     // only briefly: losing the position is better than a box that will
@@ -2918,6 +2925,7 @@ async fn shut_down(
     // Sound and lights are off; now stop every task. Reached for a park,
     // and when sleep could not be armed: a box that drains can be
     // recharged, but one asleep with no way to wake is stuck.
+    watchdog.stop();
     PARKED.store(true, Ordering::Relaxed);
     park_task().await;
 }
@@ -3186,7 +3194,11 @@ async fn main(spawner: Spawner) {
     rest_after_a_fault(&mut board, &mut gates, rgb.as_ref(), &mut lpwr).await;
     refuse_to_start_on_an_empty_pack(&mut board, &mut gates, rgb.as_ref(), &mut lpwr).await;
 
+    // From here on, the loop below feeds it.
+    let mut watchdog = watchdog::Watchdog::start(p.TIMG1);
+
     loop {
+        watchdog.check();
         update_led(rgb.as_ref(), &mut gates, &mut shown);
 
         // The start-up jingle, once the codec is ready.
@@ -3214,7 +3226,14 @@ async fn main(spawner: Spawner) {
         // The box said it is turning off. Do it once the announcement has
         // finished.
         if SHUTTING_DOWN.load(Ordering::Relaxed) && !ANNOUNCING.load(Ordering::Relaxed) {
-            shut_down(&mut board, &mut gates, rgb.as_ref(), &mut lpwr).await;
+            shut_down(
+                &mut board,
+                &mut gates,
+                rgb.as_ref(),
+                &mut lpwr,
+                &mut watchdog,
+            )
+            .await;
         }
 
         let mut buf = [0u8; 16];

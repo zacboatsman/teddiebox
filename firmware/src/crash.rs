@@ -1,5 +1,6 @@
-//! Crashes: the panic handler that keeps a record of one, and the boot that
-//! reports it, on the console and in `CRASH.TXT` on the card. The record itself is `teddiebox_core::crash`.
+//! Crashes: the panic handler that keeps a record of one, a stalled task
+//! ending in one, and the boot that reports it, on the console and in
+//! `CRASH.TXT` on the card. The record itself is `teddiebox_core::crash`.
 
 use core::panic::PanicInfo;
 
@@ -8,6 +9,7 @@ use esp_hal::system::Cpu;
 use portable_atomic::{AtomicU32, Ordering};
 use teddiebox_core::crash::{CrashRecord, BACKTRACE, FAULT_LATCHED, WORDS};
 use teddiebox_core::heapless::String;
+use teddiebox_core::supervisor::Task;
 
 use crate::storage::Mounted;
 
@@ -87,6 +89,14 @@ fn watchdog_reset() -> bool {
                 | SocResetReason::SysSuperWdt
         )
     )
+}
+
+/// Ends a run whose `task` stopped reporting in: keeps a record of it, then
+/// resets.
+pub(crate) fn stalled(task: Task) -> ! {
+    save(&CrashRecord::stall(task));
+    esp_println::println!("teddiebox: the {} task stopped — resetting", task.name());
+    esp_hal::system::software_reset()
 }
 
 /// Prints the panic and its backtrace, as `esp-backtrace` would, keeps a
