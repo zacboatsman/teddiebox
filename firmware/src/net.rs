@@ -19,7 +19,7 @@ use esp_radio::wifi::{
     ControllerConfig, DisconnectReason, Interface, Password, Ssid, WifiController, WifiError,
 };
 use teddiebox_config::{Config, Security};
-use teddiebox_core::heapless;
+use teddiebox_core::{heapless, scan};
 
 /// The network the box raises when both ears are held at boot.
 ///
@@ -84,6 +84,19 @@ impl From<WifiError> for Error {
     fn from(error: WifiError) -> Self {
         Error::Wifi(error)
     }
+}
+
+/// The channels a scan visits: those the driver's default country, `CN`,
+/// allows.
+const CHANNELS: core::ops::RangeInclusive<u8> = 1..=13;
+
+/// What a scan heard.
+#[derive(Debug, Clone, Copy)]
+pub struct Heard {
+    /// Access points kept, the strongest.
+    pub kept: usize,
+    /// Access points heard, kept or not.
+    pub all: usize,
 }
 
 /// The driver's buffers, capped where its defaults let frames fill the C
@@ -196,33 +209,43 @@ impl<'d, const SOCKETS: usize> Radio<'d, SOCKETS> {
     /// A scan cannot fail because of a password or an address, so an empty
     /// result points at the radio, the antenna or the surroundings.
     ///
-    /// Fills `out` and returns how many entries were written; the scan stops
-    /// at `out.len()` results.
+    /// Keeps the strongest access points heard in `out`, and says how many
+    /// it kept and how many it heard.
     ///
-    /// **This allocates.** `scan_async` returns a `Vec` on the Wi-Fi heap. It
-    /// is copied into `out` and dropped before returning, because that heap is
-    /// sized for the Wi-Fi driver only.
+    /// One channel at a time, taking that channel's records before the next:
+    /// the driver keeps a record of every access point a scan hears, with no
+    /// limit of its own, in the C heap (`heap`). Over all channels at once,
+    /// at 48 access points, a scan never returned. A channel's records also
+    /// come into a `Vec` on the Rust heap, so they are taken `out.len()` at
+    /// most.
+    ///
+    /// The driver copies each beacon a scan takes without testing the copy,
+    /// so this runs only while the network is down: then the C heap holds no
+    /// frames in flight and no TLS session.
     ///
     /// **No timeout here**; the caller decides how long to wait, as for
     /// [`Session::connect`].
-    pub async fn scan(&mut self, out: &mut [AccessPointInfo]) -> Result<usize, Error> {
+    pub async fn scan(&mut self, out: &mut [AccessPointInfo]) -> Result<Heard, Error> {
         let mut controller = WifiController::new(self.wifi.reborrow(), controller_config())?;
-        // With the driver's default time per channel (10-20 ms), a scan
-        // misses networks: four scans in a row found 7, 3, 6 and 8 access
-        // points, and one missed a network right next to the box at -29 dBm.
-        // So it waits longer per channel. Fourteen channels at 300 ms is
-        // still well within the caller's timeout.
-        let config =
-            ScanConfig::default()
+        let mut heard = Heard { kept: 0, all: 0 };
+        for channel in CHANNELS {
+            // With the driver's default time per channel (10-20 ms), a scan
+            // misses networks: four scans in a row found 7, 3, 6 and 8 access
+            // points, and one missed a network right next to the box at -29
+            // dBm. So it waits longer per channel.
+            let config = ScanConfig::default()
+                .with_channel(channel)
                 .with_max(out.len())
                 .with_scan_type(ScanTypeConfig::Active {
                     min: EspDuration::from_millis(100),
                     max: EspDuration::from_millis(300),
                 });
-        let found = controller.scan_async(&config).await?;
-        let n = found.len().min(out.len());
-        out[..n].clone_from_slice(&found[..n]);
-        Ok(n)
+            for ap in controller.scan_async(&config).await? {
+                heard.all += 1;
+                scan::keep_strongest(out, &mut heard.kept, ap, |ap| ap.signal_strength);
+            }
+        }
+        Ok(heard)
     }
 
     /// Powers the modem and builds a DHCP network stack on it.

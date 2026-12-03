@@ -768,17 +768,7 @@ fn ears_skip() -> bool {
     critical_section::with(|cs| SETTINGS.borrow_ref(cs).config().ears_skip)
 }
 
-/// Access points one scan will report.
-///
-/// **16 is a tested limit.** At 48, `scan_async` never returned, on every
-/// attempt; the other tasks kept running, so only the radio task was stuck.
-/// 16 has always worked. Where the limit lies between the two is unknown;
-/// the heap is the first suspect.
-///
-/// The driver fills the list **in channel order, not by signal strength**, so
-/// in a busy area it can stop before the high channels (in one test it filled
-/// up on channels 1 to 8 and missed a strong access point on channel 11). A
-/// cut-off list is therefore reported as cut off.
+/// Access points one scan reports: the strongest it heard, on any channel.
 const SCAN_LIMIT: usize = 16;
 
 /// How long a scan may take before it is called a failure.
@@ -789,8 +779,10 @@ const SCAN_LIMIT: usize = 16;
 ///
 /// **It does not catch everything.** `select` only checks the timer when the
 /// task is polled, so a scan that blocks *inside* its own `poll` is never
-/// interrupted. That is what happened at `SCAN_LIMIT` 48. This catches a scan
-/// that waits for ever for an event, not one that never yields.
+/// interrupted. This catches a scan that waits for ever for an event, not
+/// one that never yields.
+///
+/// Thirteen channels at up to 300 ms each take about 4 s.
 const SCAN_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Set when the box is about to stop being able to write the card.
@@ -2507,11 +2499,13 @@ async fn scan_and_report(radio: &mut net::Radio<'_>) {
     let mut seen: [_; SCAN_LIMIT] = core::array::from_fn(|_| Default::default());
 
     match select(radio.scan(&mut seen), Timer::after(SCAN_TIMEOUT)).await {
-        Either::First(Ok(0)) => esp_println::println!(
+        Either::First(Ok(heard)) if heard.all == 0 => esp_println::println!(
             "teddiebox: net heard nothing — radio came up, no access point in range"
         ),
-        Either::First(Ok(found)) => {
-            for ap in &seen[..found] {
+        Either::First(Ok(heard)) => {
+            let kept = &mut seen[..heard.kept];
+            kept.sort_unstable_by_key(|ap| core::cmp::Reverse(ap.signal_strength));
+            for ap in kept.iter() {
                 esp_println::println!(
                     "teddiebox: net   {} ch{} {} dBm {:?}",
                     ap.ssid.as_str(),
@@ -2520,14 +2514,14 @@ async fn scan_and_report(radio: &mut net::Radio<'_>) {
                     ap.auth_method
                 );
             }
-            esp_println::println!("teddiebox: net {found} access points");
-            // A full list means the driver stopped collecting; the
-            // highest channels were left out.
-            if found == SCAN_LIMIT {
+            if heard.all > heard.kept {
                 esp_println::println!(
-                    "teddiebox: net   list is truncated at {SCAN_LIMIT} — \
-                     the high channels were not reached"
+                    "teddiebox: net the strongest {} of {} access points",
+                    heard.kept,
+                    heard.all
                 );
+            } else {
+                esp_println::println!("teddiebox: net {} access points", heard.all);
             }
         }
         Either::First(Err(e)) => esp_println::println!("teddiebox: net scan failed — {e:?}"),
