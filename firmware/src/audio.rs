@@ -21,7 +21,7 @@ use teddiebox_core::cushion::Cushion;
 use teddiebox_core::wav::{WavError, WavFormat};
 use teddiebox_core::Position;
 
-use teddiebox_audio::{LibOpus, OpusState, Skip, TafBuffers, TafDecoder, MAX_FRAME_SAMPLES};
+use teddiebox_audio::{LibOpus, OpusState, TafBuffers, TafDecoder, MAX_FRAME_SAMPLES};
 
 use crate::storage::{page_read_times, CardPages, Mounted};
 use crate::BENCH;
@@ -629,7 +629,7 @@ fn open_source(card: &Mounted, source: Source) -> Result<(RawFile, u32), &'stati
 /// A skip drops the partly pushed frame and plays its cue before the new
 /// chapter. The audio already in the DMA buffer (up to `BUFFER_BYTES`) still
 /// plays first, so a little of the old chapter is heard; clearing it would
-/// mean restarting the transfer, which clicks. A skip that cannot move plays
+/// mean restarting the transfer, which clicks. A skip that fails plays
 /// nothing.
 ///
 /// After a skip, the caller's PCM checksum no longer matches a full decode on
@@ -638,35 +638,19 @@ fn handle_skip(
     decoder: &mut TafDecoder<'_, CardPages<'_>, LibOpus<'_>>,
     pending: &mut core::ops::Range<usize>,
     instead: &mut Option<CueSamples>,
-    end_after_cue: &mut bool,
 ) {
-    match SKIP.swap(SKIP_NONE, Ordering::Relaxed) {
-        SKIP_NONE => {}
-        n if n > 0 => match decoder.next_chapter() {
-            Ok(Skip::To(chapter)) => {
-                esp_println::println!("teddiebox: taf skipped to chapter {chapter}");
-                *pending = 0..0;
-                *instead = Some(Cue::SkipForward.samples());
-                *end_after_cue = false;
-            }
-            // Skipping past the last chapter ends the story, on its cue.
-            Ok(Skip::PastTheEnd) => {
-                esp_println::println!("teddiebox: taf skipped past the last chapter");
-                *pending = 0..0;
-                *instead = Some(Cue::SkipForward.samples());
-                *end_after_cue = true;
-            }
-            Err(_) => esp_println::println!("teddiebox: taf could not skip forward"),
-        },
-        _ => match decoder.previous_chapter() {
-            Ok(chapter) => {
-                esp_println::println!("teddiebox: taf skipped back to chapter {chapter}");
-                *pending = 0..0;
-                *instead = Some(Cue::SkipBack.samples());
-                *end_after_cue = false;
-            }
-            Err(_) => esp_println::println!("teddiebox: taf could not skip back"),
-        },
+    let (moved, cue) = match SKIP.swap(SKIP_NONE, Ordering::Relaxed) {
+        SKIP_NONE => return,
+        n if n > 0 => (decoder.next_chapter(), Cue::SkipForward),
+        _ => (decoder.previous_chapter(), Cue::SkipBack),
+    };
+    match moved {
+        Ok(chapter) => {
+            esp_println::println!("teddiebox: taf skipped to chapter {chapter}");
+            *pending = 0..0;
+            *instead = Some(cue.samples());
+        }
+        Err(_) => esp_println::println!("teddiebox: taf could not skip"),
     }
 }
 
@@ -867,7 +851,6 @@ fn next_chunk(
     pcm: &mut [i16; MAX_FRAME_SAMPLES],
     instead: &mut Option<CueSamples>,
     over: &mut Option<CueSamples>,
-    end_after_cue: bool,
     pcm_crc: &mut Option<Crc32>,
     frames: &mut u32,
     decode_us: &mut u64,
@@ -880,9 +863,6 @@ fn next_chunk(
             *instead = None;
         }
         return NextChunk::Ready(0..CUE_CHUNK * 2);
-    }
-    if end_after_cue {
-        return NextChunk::End;
     }
 
     let began = Instant::now();
@@ -1040,9 +1020,6 @@ async fn play_taf_inner(
     // A cue that takes the story's place for a moment, as a skip's does.
     // While it lasts, frames come from it instead of the decoder.
     let mut instead: Option<CueSamples> = None;
-    // Set by a skip past the last chapter: the story ends once its cue has
-    // played.
-    let mut end_after_cue = false;
     loop {
         // The caller's turn, since this loop occupies the media task for the
         // whole story (for example to notice a lifted figure). Called before
@@ -1056,15 +1033,7 @@ async fn play_taf_inner(
 
         // Checked after the stop, so a skip does not happen in a story that
         // is about to stop.
-        //
-        // A skip drops the partly pushed frame and plays its cue before the
-        // new chapter. The audio already in the DMA buffer (up to
-        // `BUFFER_BYTES`) still plays first, so a little of the old chapter
-        // is heard; clearing it would mean restarting the transfer, which
-        // clicks. A skip that cannot move plays nothing.
-        //
-        // After a skip, `pcm_crc` no longer matches a full decode on the host.
-        handle_skip(&mut decoder, &mut pending, &mut instead, &mut end_after_cue);
+        handle_skip(&mut decoder, &mut pending, &mut instead);
         if let Some(cue) = take_cue() {
             over = Some(cue.samples());
         }
@@ -1091,7 +1060,6 @@ async fn play_taf_inner(
             &mut scratch.pcm,
             &mut instead,
             &mut over,
-            end_after_cue,
             &mut pcm_crc,
             &mut frames,
             &mut decode_us,
