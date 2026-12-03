@@ -1018,6 +1018,70 @@ const READ_BLOCK_5: [u8; 11] = [
     0x22, 0x20, 0x44, 0x33, 0x22, 0x11, 0x50, 0x03, 0x04, 0xE0, 0x05,
 ];
 
+/// GET RANDOM NUMBER addressed to [`UID`], as stock firmware sends
+/// it.
+const GET_RANDOM_NUMBER_OF_UID: [u8; 11] = [
+    0x22, 0xB2, 0x04, 0x44, 0x33, 0x22, 0x11, 0x50, 0x03, 0x04, 0xE0,
+];
+
+#[test]
+fn a_figure_on_the_box_answers_get_random_number_addressed_to_it() {
+    // Given: flags, then the random number
+    let spi = transceive_transactions(
+        &GET_RANDOM_NUMBER_OF_UID,
+        [0x00, 0xB0],
+        2,
+        &[0x00, 0xCD, 0xAB],
+    );
+    let mut r = Trf7962a::new(
+        SpiMock::new(&spi),
+        CheckedDelay::new(&answered(0)),
+        PinMock::new(&irq_exchange()),
+    );
+
+    // When
+    let answers = r.tag_answers(&UID);
+
+    // Then
+    assert_eq!(answers, Ok(true));
+    finish(r);
+}
+
+#[test]
+fn a_figure_that_is_not_there_does_not_answer() {
+    // Given
+    let spi = transmit_transactions(&GET_RANDOM_NUMBER_OF_UID, [0x00, 0xB0]);
+    let mut r = Trf7962a::new(
+        SpiMock::new(&spi),
+        CheckedDelay::new(&polls(IRQ_POLL_ATTEMPTS as usize)),
+        PinMock::new(&irq_never()),
+    );
+
+    // When
+    let answers = r.tag_answers(&UID);
+
+    // Then
+    assert_eq!(answers, Ok(false));
+    finish(r);
+}
+
+/// The transmitter bit of the chip status word, and nothing else.
+#[test]
+fn the_field_goes_off_and_on_with_the_chip_status_word() {
+    // Given
+    let mut spi = spi_write(vec![0x00, 0x00]);
+    spi.extend(spi_write(vec![0x00, 0x20]));
+    let mut r = reader(&spi);
+
+    // When
+    let off = r.field_off();
+    let on = r.field_on();
+
+    // Then
+    assert_eq!((off, on), (Ok(()), Ok(())));
+    check(r);
+}
+
 #[test]
 fn a_block_read_returns_the_four_data_bytes_in_wire_order() {
     // Given

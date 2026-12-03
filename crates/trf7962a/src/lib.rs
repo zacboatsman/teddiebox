@@ -272,11 +272,23 @@ where
     /// NUMBER included, until it loses power (SL2S2602 §9.5.3.2). The only way
     /// to reset it is to turn the field off. Confirmed on the board.
     pub fn reset_tags(&mut self) -> Result<(), Error<E>> {
-        self.write_register(regs::CHIP_STATUS_CONTROL, regs::CHIP_STATUS_RF_OFF)?;
+        self.field_off()?;
         self.delay.delay_ms(FIELD_OFF_MS);
-        self.write_register(regs::CHIP_STATUS_CONTROL, regs::CHIP_STATUS_RF_ON)?;
+        self.field_on()?;
         self.delay.delay_ms(FIELD_SETTLE_MS);
         Ok(())
+    }
+
+    /// Takes the field away. Every tag in it loses power, and a figure is
+    /// back in privacy mode when the field returns.
+    pub fn field_off(&mut self) -> Result<(), Error<E>> {
+        self.write_register(regs::CHIP_STATUS_CONTROL, regs::CHIP_STATUS_RF_OFF)
+    }
+
+    /// Puts the field back. A tag cannot answer for [`FIELD_SETTLE_MS`]
+    /// after; the caller waits, so it can wait without blocking.
+    pub fn field_on(&mut self) -> Result<(), Error<E>> {
+        self.write_register(regs::CHIP_STATUS_CONTROL, regs::CHIP_STATUS_RF_ON)
     }
 
     /// Says whether the reader is asserting its interrupt line right now.
@@ -528,6 +540,19 @@ where
             Err(Error::Timeout) => Ok(false),
             Err(e) => Err(e),
         }
+    }
+
+    /// Whether the tag with `uid` is on the box, without unlocking it: GET
+    /// RANDOM NUMBER addressed to it, which a figure answers even in privacy
+    /// mode. Only that tag answers.
+    pub fn tag_answers(&mut self, uid: &[u8; 8]) -> Result<bool, Error<E>> {
+        let mut buf = [0u8; MAX_RESPONSE];
+        let n = self.transceive(&slix::get_random_number_addressed_request(uid), &mut buf)?;
+        if n == 0 {
+            return Ok(false);
+        }
+        tag_error(&buf[..n])?;
+        Ok(true)
     }
 
     /// Unlocks, then runs an inventory. This is what the firmware calls; a
