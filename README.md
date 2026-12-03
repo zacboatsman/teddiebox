@@ -40,6 +40,17 @@ teddiebox remembers the position of every story, also across power-off.
 - A flat battery or a reset loses the position since the last write. Writing
   more often would wear the SD card.
 
+### Room on the card
+
+As on a stock box, a download that finds the card less than 10 % free first
+removes the oldest downloads, until 30 % is free.
+
+- Only stories the box downloaded itself go. System sounds and stories copied
+  onto the card are kept.
+- Nothing is removed while a story plays.
+- A FAT16 card keeps no count of its free space, so nothing is removed from
+  one.
+
 ### Chapter skip
 
 - **Hold an ear** for about half a second: the larger (right) ear skips

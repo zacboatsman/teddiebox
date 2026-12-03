@@ -30,6 +30,18 @@ pub fn hex8(value: u32) -> [u8; 8] {
     out
 }
 
+/// Reads eight hex digits back, as [`hex8`] writes them; `None` for anything
+/// else, so a file that is not a content name is not taken for one.
+pub fn parse_hex8(digits: &[u8]) -> Option<u32> {
+    if digits.len() != 8 {
+        return None;
+    }
+    digits.iter().try_fold(0u32, |value, &digit| {
+        let nibble = char::from(digit).to_digit(16)?;
+        Some(value << 4 | nibble)
+    })
+}
+
 /// Maps a tag's UID to where its content lives on the card.
 ///
 /// `uid` is in the order the reader returns it (least significant byte
@@ -46,7 +58,7 @@ pub fn content_path(uid: [u8; 8]) -> ContentPath {
 
 #[cfg(test)]
 mod tests {
-    use super::{content_path, hex8, ContentPath};
+    use super::{content_path, hex8, parse_hex8, ContentPath};
 
     /// A real Tonie, stored on a real card at `CONTENT/1C2D3E4F/500304E0`.
     #[test]
@@ -150,5 +162,43 @@ mod tests {
 
         // Then
         assert_eq!(name, *b"FFFFFFFF");
+    }
+
+    #[test]
+    fn eight_hex_digits_read_back_as_written() {
+        // Given
+        let written = hex8(0x5003_04E0);
+
+        // When
+        let read = parse_hex8(&written);
+
+        // Then
+        assert_eq!(read, Some(0x5003_04E0));
+    }
+
+    /// FAT stores short names in upper case, but a card written elsewhere
+    /// may not.
+    #[test]
+    fn lower_case_digits_read_too() {
+        // Given
+        let digits = b"500304e0";
+
+        // When
+        let read = parse_hex8(digits);
+
+        // Then
+        assert_eq!(read, Some(0x5003_04E0));
+    }
+
+    #[test]
+    fn a_name_that_is_not_eight_hex_digits_is_not_a_content_name() {
+        // Given
+        let names: [&[u8]; 3] = [b"ORDER", b"5003O4E0", b"500304E00"];
+
+        // When
+        let read = names.map(parse_hex8);
+
+        // Then
+        assert_eq!(read, [None; 3]);
     }
 }

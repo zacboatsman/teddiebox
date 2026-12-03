@@ -26,7 +26,7 @@ pub use availability::{is_stock, playable_now};
 pub use cache::{
     decide, is_whole, place, revalidate, Cached, Decision, Freshness, Landing, Placement,
 };
-pub use content_path::{content_path, hex8, ContentPath};
+pub use content_path::{content_path, hex8, parse_hex8, ContentPath};
 pub use handshake::{CardSays, Handshake, Step, DEADLINE_MS, RETRY_MS};
 pub use outcome::{Outcome, Outcomes, Unavailable};
 pub use reconcile::{reconcile, Action, Mismatch};

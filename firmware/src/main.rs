@@ -75,8 +75,8 @@ use teddiebox_core::{
     Position, PowerOffReason, TagUid, TiltAndTap, Unavailable, VolumeLimit,
 };
 use teddiebox_download::{
-    CardSays, ContentPath, ContentSink, Handshake, Head, Outcome, Pages, Placement, Plan, Sidecar,
-    Step, Throttle, Transfer, Work, Writer,
+    has_room, needs_room, CardSays, ContentPath, ContentSink, Handshake, Head, Outcome, Pages,
+    Placement, Plan, Sidecar, Step, Survey, Throttle, Transfer, Work, Writer,
 };
 
 use crate::index::CardIndex;
@@ -522,14 +522,60 @@ fn plan_download(card: Option<&storage::Mounted>, path: ContentPath) -> Plan {
 /// complete, so a download without one could play a story that stops in the
 /// middle. Hence a download goes on only if this succeeds, which needs the
 /// server to have said how long the story is.
+///
+/// It also takes the story's place in the download order, by which the
+/// oldest goes first when the card needs room.
 fn write_sidecar(
     card: &storage::Mounted,
     dir: u32,
     file: u32,
     sidecar: Option<Sidecar>,
 ) -> Result<(), &'static str> {
-    let sidecar = sidecar.ok_or("the server did not say how long the story is")?;
+    let mut sidecar = sidecar.ok_or("the server did not say how long the story is")?;
+    sidecar.order = Some(card.next_order()?);
     card.write_sidecar(dir, file, sidecar.render().as_bytes())
+}
+
+/// Makes room on the card before a download from the start, as stock
+/// firmware does: below 10 % free, the oldest downloads go until 30 % is
+/// free (see `teddiebox_download::Survey`). Never `keep`, the story about to
+/// be downloaded.
+///
+/// Not while a story plays, as on stock: the card is busy for the whole
+/// survey.
+fn make_room(card: &storage::Mounted, keep: ContentPath) {
+    if PLAYING.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some((free, size)) = card.free_space() else {
+        esp_println::println!("teddiebox: card keeps no free-space count — no room made");
+        return;
+    };
+    if !needs_room(free, size) {
+        return;
+    }
+    esp_println::println!("teddiebox: card {free} of {size} bytes free — making room");
+    loop {
+        let mut survey = Survey::new(keep);
+        card.survey_downloads(&mut survey);
+        let Some(oldest) = survey.oldest() else {
+            esp_println::println!("teddiebox: no download left to remove");
+            return;
+        };
+        if let Err(reason) = card.remove_download(oldest) {
+            esp_println::println!("teddiebox: room not made — {reason}");
+            return;
+        }
+        esp_println::println!(
+            "teddiebox: removed /CONTENT/{:08X}/{:08X}",
+            oldest.directory,
+            oldest.file
+        );
+        match card.free_space() {
+            Some((free, size)) if !has_room(free, size) => {}
+            _ => return,
+        }
+    }
 }
 
 /// Moves whatever the network has produced onto the card.
@@ -564,7 +610,10 @@ fn service_download(card: Option<&storage::Mounted>, write: &mut Option<CacheWri
             let (dir, file) = (path.directory, path.file);
             let opened = card.ok_or("the card is not mounted").and_then(|card| {
                 match placement {
-                    Placement::Restart => card.open_download_for_write(dir, file),
+                    Placement::Restart => {
+                        make_room(card, path);
+                        card.open_download_for_write(dir, file)
+                    }
                     Placement::Continue => card.open_download_for_append(dir, file),
                     Placement::Refuse => {
                         Err("the server answered with a range this file cannot take")
