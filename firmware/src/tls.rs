@@ -435,13 +435,14 @@ pub async fn probe(client: &Client, stack: &Stack<'_>, server: &str) -> Result<(
     let socket = connect(stack, address, port, &mut rx, &mut tx).await?;
     esp_println::println!("teddiebox: tls connected, starting the handshake");
 
-    // mbedtls shares the Wi-Fi driver's heap. When a session does not fit,
+    // mbedtls shares the C heap with the Wi-Fi driver. When a session does
+    // not fit,
     // the error is `MBEDTLS_ERR_CIPHER_ALLOC_FAILED`, or a fatal alert from
     // the server that looks like a protocol fault. So the free heap is
     // printed.
     esp_println::println!(
         "teddiebox: tls heap free {} bytes before the session",
-        esp_alloc::HEAP.free()
+        crate::heap::c_free()
     );
 
     let mut session = client.session(socket, false).map_err(Error::Handshake)?;
@@ -470,7 +471,7 @@ pub async fn probe(client: &Client, stack: &Stack<'_>, server: &str) -> Result<(
         .unwrap_or("<empty>");
     esp_println::println!(
         "teddiebox: tls server said {line} — heap free {} bytes with the session open",
-        esp_alloc::HEAP.free()
+        crate::heap::c_free()
     );
 
     let _ = session.close().await;

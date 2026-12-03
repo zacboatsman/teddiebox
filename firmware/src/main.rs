@@ -5,6 +5,7 @@ mod audio;
 mod battery;
 mod commands;
 mod flash;
+mod heap;
 mod i2c_bus;
 mod identity;
 mod index;
@@ -73,13 +74,6 @@ use teddiebox_download::{
 
 use crate::index::CardIndex;
 use crate::pins::BoardPins;
-
-/// Bytes of heap for the Wi-Fi stack, which mbedtls shares (see `tls.rs`).
-///
-/// Estimated, not measured. `ControllerConfig::default()` asks the driver for
-/// 10 static RX buffers of about 1.6 KB each, plus 32 dynamic RX and 32
-/// dynamic TX buffers; mbedtls adds its record buffers and cipher contexts.
-const RADIO_HEAP: usize = 88 * 1024;
 
 // The ESP-IDF bootloader identifies an app by this descriptor. Without it the
 // image still links, but flashing tools reject it.
@@ -779,7 +773,7 @@ fn ears_skip() -> bool {
 /// **16 is a tested limit.** At 48, `scan_async` never returned, on every
 /// attempt; the other tasks kept running, so only the radio task was stuck.
 /// 16 has always worked. Where the limit lies between the two is unknown;
-/// `RADIO_HEAP` is the first suspect.
+/// the heap is the first suspect.
 ///
 /// The driver fills the list **in channel order, not by signal strength**, so
 /// in a busy area it can stop before the high channels (in one test it filled
@@ -2928,12 +2922,12 @@ async fn main(spawner: Spawner) {
     esp_println::println!("teddiebox: version {}", env!("TEDDIEBOX_VERSION"));
 
     // Only the radio stack (esp-radio and TLS) allocates; libopus must not
-    // (it panics instead of allocating).
+    // (it panics instead of allocating). See `heap` for its two heaps.
     //
-    // The heap is a static, so it comes out of the stack: `esp-hal` places
+    // The heaps are statics, so they come out of the stack: `esp-hal` places
     // the stack between the end of `.bss` and the top of DRAM. Check the
     // stack size, not the heap size, to know whether the box still boots.
-    esp_alloc::heap_allocator!(size: RADIO_HEAP);
+    heap::init();
 
     let timg0 = TimerGroup::new(p.TIMG0);
     esp_rtos::start(timg0.timer0, p.FROM_CPU_INTR0);
