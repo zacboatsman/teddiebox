@@ -14,6 +14,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 use critical_section::Mutex as CsMutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use embedded_hal_bus::spi::ExclusiveDevice;
@@ -676,6 +677,10 @@ pub(crate) static PLATE_REPORT: AtomicBool = AtomicBool::new(false);
 /// pass is never seen, which is fine.
 pub(crate) static PLATE_TAG: Signal<CriticalSectionRawMutex, Seen> = Signal::new();
 
+/// Held while the reader's field is on for a poll, so the battery is not
+/// read meanwhile, as stock firmware arranges: the field draws on it.
+pub(crate) static FIELD_IN_USE: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
+
 /// Serves one console `nfc` command, if a request is pending.
 async fn handle_console_request(reader: &mut Reader, request: u8) {
     match request {
@@ -870,11 +875,12 @@ pub(crate) async fn nfc_reader(
             Instant::now().as_millis(),
         );
         if due {
+            let _field = FIELD_IN_USE.lock().await;
             reader.field_on().await;
-        }
-        poll_plate(&mut reader, &mut poll);
-        if due {
+            poll_plate(&mut reader, &mut poll);
             reader.field_off();
+        } else {
+            poll_plate(&mut reader, &mut poll);
         }
 
         // Console requests are still answered within 100 ms; the box is

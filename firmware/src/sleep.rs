@@ -8,28 +8,45 @@ use esp_hal::gpio::{Event as GpioEvent, Input, WakeupConfig};
 use esp_hal::peripherals::LPWR;
 use esp_hal::rtc_cntl::sleep::{LowPower, RtcSleepConfig};
 
-/// Arms the ear/wake line as the only wake source.
+/// Arms the ear/wake line and, if it is given, the charger as wake sources,
+/// as stock firmware sleeps.
 ///
-/// **Only one wake level.** Deep sleep powers down the normal GPIO block, so
-/// the wake pin needs the *low-power* path (per esp-hal's wakeup module). On
-/// this chip that path uses one level for all its pins. A second source of
-/// the opposite level would need a mode that keeps more of the chip powered,
-/// using the current sleep is meant to save. The charger has the opposite
-/// level, so it is not a wake source.
+/// The wake line wakes on low. The charger wakes on whichever level it is not
+/// at now, so plugging it in wakes a box on its battery and pulling it out
+/// wakes a box on the charger. Deep sleep powers down the normal GPIO block,
+/// so both need the *low-power* path. esp-hal puts the pins that wake on low
+/// on `ext1`; a charger waking on high takes `ext0`, which keeps the RTC
+/// peripheral domain powered, the cost stock pays too.
 ///
-/// **Both calls are needed.** `listen` sets the wake *condition*, and the
-/// wakeup config sets the *path* that works during sleep.
+/// **Both calls are needed for each pin.** `listen` sets the wake
+/// *condition*, and the wakeup config sets the *path* that works during
+/// sleep.
 ///
-/// The line must be released first: if the pin is already at its wake level,
-/// the chip wakes immediately. A held ear keeps the line low, so this returns
-/// an error rather than waiting; the caller does the waiting.
-pub fn arm(wake: &mut Input<'static>) -> Result<(), &'static str> {
+/// The wake line must be released first: if the pin is already at its wake
+/// level, the chip wakes immediately. A held ear keeps the line low, so this
+/// returns an error rather than waiting; the caller does the waiting.
+pub fn arm(
+    wake: &mut Input<'static>,
+    charger: Option<&mut Input<'static>>,
+) -> Result<(), &'static str> {
     if wake.is_low() {
         return Err("the wake line is still held down");
     }
+    let low_power = WakeupConfig::default().with_low_power_path(true);
     wake.listen(GpioEvent::LowLevel);
-    wake.apply_wakeup_config(&WakeupConfig::default().with_low_power_path(true))
-        .map_err(|_| "the wake pad has no low-power path")
+    wake.apply_wakeup_config(&low_power)
+        .map_err(|_| "the wake pad has no low-power path")?;
+    if let Some(charger) = charger {
+        charger.listen(if charger.is_high() {
+            GpioEvent::LowLevel
+        } else {
+            GpioEvent::HighLevel
+        });
+        charger
+            .apply_wakeup_config(&low_power)
+            .map_err(|_| "the charger pad has no low-power path")?;
+    }
+    Ok(())
 }
 
 /// Enters deep sleep and does not return.

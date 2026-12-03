@@ -39,7 +39,7 @@ use teddiebox_console::{MAX_PASSPHRASE, MAX_SSID};
 use teddiebox_core::heapless::String;
 
 use esp_backtrace as _;
-use esp_hal::analog::adc::{Adc, AdcConfig, Attenuation};
+use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcConfig, Attenuation};
 use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
 use esp_hal::i2c::master::{Config as I2cConfig, I2c};
 use esp_hal::i2s::master::{Channels, DataFormat, I2s, TdmConfig};
@@ -62,6 +62,7 @@ use teddiebox_core::pipe::Pipe;
 use teddiebox_core::place::PendingPlace;
 use teddiebox_core::plate::{Placed, Settlement};
 use teddiebox_core::position::{self, MAX_POSITION};
+use teddiebox_core::power;
 use teddiebox_core::sounds::{Language, Sound};
 use teddiebox_core::tone;
 
@@ -895,8 +896,9 @@ static STAY_AWAKE: AtomicBool = AtomicBool::new(false);
 /// disappear during a measurement. Reset to on at every boot.
 static AUTO_SLEEP: AtomicBool = AtomicBool::new(true);
 
-/// Takes the wake line, arms it, and enters deep sleep. Returns only on
-/// failure, and then the box is still awake and still dark.
+/// Takes the wake line and the charger's pin, arms them, and enters deep
+/// sleep. Returns only on failure, and then the box is still awake and still
+/// dark.
 ///
 /// The caller has already turned off sound and lights.
 async fn sleep_now(lpwr: &mut Option<LPWR<'static>>) -> Result<(), &'static str> {
@@ -912,6 +914,21 @@ async fn sleep_now(lpwr: &mut Option<LPWR<'static>>) -> Result<(), &'static str>
     let Some(mut wake) = held else {
         return Err("the wake line never arrived");
     };
+    // Without it the box still wakes on the ears; only the charger would not
+    // wake it.
+    let mut charger = None;
+    for _ in 0..40 {
+        charger = critical_section::with(|cs| battery::CHARGER_LINE.borrow_ref_mut(cs).take());
+        if charger.is_some() {
+            break;
+        }
+        Timer::after(Duration::from_millis(5)).await;
+    }
+    if charger.is_none() {
+        esp_println::println!(
+            "teddiebox: the charger line never arrived — waking on the ears only"
+        );
+    }
 
     // A held ear keeps the line at its wake level, which would end the sleep
     // at once, so wait for it to be released. Limited to ten seconds; longer
@@ -925,10 +942,10 @@ async fn sleep_now(lpwr: &mut Option<LPWR<'static>>) -> Result<(), &'static str>
 
     // Printed before arming: the message needs time to leave the UART, and
     // an ear press during that wait must not happen while the wake is armed.
-    esp_println::println!("teddiebox: sleeping — press an ear to wake");
+    esp_println::println!("teddiebox: sleeping — press an ear or plug the charger to wake");
     Timer::after(Duration::from_millis(50)).await;
 
-    let outcome = sleep::arm(&mut wake).and_then(|()| {
+    let outcome = sleep::arm(&mut wake, charger.as_mut()).and_then(|()| {
         lpwr.take()
             .ok_or("the low-power peripheral has already been taken")
     });
@@ -937,6 +954,9 @@ async fn sleep_now(lpwr: &mut Option<LPWR<'static>>) -> Result<(), &'static str>
         Err(reason) => {
             critical_section::with(|cs| {
                 inputs::WAKE_LINE.borrow_ref_mut(cs).replace(wake);
+                if let Some(charger) = charger {
+                    battery::CHARGER_LINE.borrow_ref_mut(cs).replace(charger);
+                }
             });
             Err(reason)
         }
@@ -1288,7 +1308,7 @@ fn perform(action: Action, index: &CardIndex<'_>, token: Option<[u8; 32]>) {
             esp_println::println!(
                 "teddiebox: plate powering off — {}",
                 match reason {
-                    PowerOffReason::PackEmpty => "the battery is below the cutoff",
+                    PowerOffReason::PackEmpty => "the battery is critical",
                     PowerOffReason::Idle => "nothing has used the box",
                 }
             );
@@ -1301,6 +1321,9 @@ fn perform(action: Action, index: &CardIndex<'_>, token: Option<[u8; 32]>) {
             // and only `Finish::Ended` clears the story's place, so the place
             // survives the power-off.
             audio::STOP.store(true, Ordering::Relaxed);
+            if reason == PowerOffReason::PackEmpty {
+                battery::latch_pack_empty();
+            }
             SHUTTING_DOWN.store(true, Ordering::Relaxed);
         }
 
@@ -2774,35 +2797,53 @@ fn bring_up_media_and_nfc(
     }
 }
 
-/// On a wake with an empty battery, shows red and goes back to sleep before the
-/// codec, card, radio or jingle start. Speaking would draw near-full power
-/// for seconds on every ear press, draining the unprotected cells below the
-/// cutoff; red costs only milliamps.
-///
-/// Only on a wake from deep sleep. A cold boot on a flat battery still starts
-/// and announces the problem.
-async fn sleep_if_pack_empty_on_wake(
+/// Refuses to start on an empty battery, as stock firmware does: see
+/// [`power::may_start`]. Runs before the codec, card, radio or jingle start.
+/// Speaking would draw near-full power for seconds on every ear press, draining
+/// the unprotected cells; a blinking light costs only milliamps.
+async fn refuse_to_start_on_an_empty_pack(
     board: &mut BoardPins<'_>,
     gates: &mut Gates,
     rgb: Option<&led::Rgb<'_>>,
     lpwr: &mut Option<LPWR<'static>>,
 ) {
-    if reset_reason(Cpu::ProCpu) != Some(SocResetReason::CoreDeepSleep) {
+    let woken = reset_reason(Cpu::ProCpu) == Some(SocResetReason::CoreDeepSleep);
+    // Taken on every boot, so a cold boot clears it too.
+    let latched = battery::take_pack_empty_latch();
+    let charging = battery::charging().await;
+    let empty = battery::pack_says_empty().await;
+    if power::may_start(woken, latched, charging, empty.is_some()) {
         return;
     }
-    let Some(mv) = battery::pack_says_empty().await else {
-        return;
-    };
-    esp_println::println!("teddiebox: battery {mv} mV on wake — below the cutoff, going back");
-    if let Some(rgb) = rgb {
-        if let Ok(red) = gates.led(colour_for(LedState::BatteryCritical)) {
-            rgb.apply(&red, FULL_BRIGHTNESS);
-        }
+    match empty {
+        Some(mv) => esp_println::println!("teddiebox: battery {mv} mV — too low to start"),
+        None => esp_println::println!(
+            "teddiebox: the battery ran out last time — charge it before starting"
+        ),
     }
-    Timer::after(Duration::from_secs(2)).await;
+    blink_refusal(gates, rgb).await;
     go_dark(board, gates, rgb).await;
     if let Err(reason) = sleep_now(lpwr).await {
         esp_println::println!("teddiebox: sleep not armed — {reason}, carrying on awake");
+    }
+}
+
+/// Stock firmware's refusal: orange, on and
+/// off every 250 ms, for five seconds.
+async fn blink_refusal(gates: &mut Gates, rgb: Option<&led::Rgb<'_>>) {
+    let Some(rgb) = rgb else {
+        return;
+    };
+    for step in 0..20 {
+        let colour = if step % 2 == 0 {
+            colour_for(LedState::BatteryLow)
+        } else {
+            board::Colour::Off
+        };
+        if let Ok(shown) = gates.led(colour) {
+            rgb.apply(&shown, FULL_BRIGHTNESS);
+        }
+        Timer::after(Duration::from_millis(250)).await;
     }
 }
 
@@ -3008,7 +3049,9 @@ async fn main(spawner: Spawner) {
     // monitoring too: its access point runs the radio the whole time. Other
     // tasks are started after the branch.
     let mut adc_config = AdcConfig::new();
-    let battery = adc_config.enable_pin(p.GPIO9, Attenuation::_11dB);
+    // Stock's set-up: 2.5 dB and curve-fitting
+    // calibration, which its battery thresholds are in.
+    let battery = adc_config.enable_pin_with_cal::<_, AdcCalCurve<_>>(p.GPIO9, Attenuation::_2p5dB);
     let charger = adc_config.enable_pin(p.GPIO8, Attenuation::_11dB);
     spawner.spawn(battery::sense(Adc::new(p.ADC1, adc_config), battery, charger).unwrap());
 
@@ -3122,7 +3165,7 @@ async fn main(spawner: Spawner) {
         since: Instant::now(),
     };
 
-    sleep_if_pack_empty_on_wake(&mut board, &mut gates, rgb.as_ref(), &mut lpwr).await;
+    refuse_to_start_on_an_empty_pack(&mut board, &mut gates, rgb.as_ref(), &mut lpwr).await;
 
     loop {
         update_led(rgb.as_ref(), &mut gates, &mut shown);

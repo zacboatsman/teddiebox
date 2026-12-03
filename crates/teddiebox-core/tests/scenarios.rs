@@ -103,18 +103,11 @@ fn an_exhausted_pack_powers_the_box_off_mid_story() {
     };
     core.handle(Event::TagPresent(TAG), &library);
 
-    // When: flat readings, as many as it takes for them to agree
-    let flat = Event::Battery {
-        pack_mv: 2_900,
-        under_load: false,
-    };
-    let readings = [(); 4].map(|_| core.handle(flat, &library));
+    // When: a pack judged below stock's critical 3,601 mV
+    let judged = core.handle(Event::Battery(3_590), &library);
 
     // Then
-    assert!(has(
-        &readings[3],
-        Action::PowerOff(PowerOffReason::PackEmpty)
-    ));
+    assert!(has(&judged, Action::PowerOff(PowerOffReason::PackEmpty)));
 }
 
 /// A figure placed for the first time since boot, whose story is already on

@@ -341,6 +341,6 @@ fn set_batlog(seconds: u8) {
         esp_println::println!("teddiebox: batlog off");
     } else {
         esp_println::println!("teddiebox: batlog every {seconds} s");
-        esp_println::println!("batlog,ms,raw,mv,playing,charger_raw");
+        esp_println::println!("batlog,ms,pin_mv,pack_mv,charging,charger_raw");
     }
 }

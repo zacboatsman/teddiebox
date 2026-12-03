@@ -1,6 +1,6 @@
 #![no_std]
 
-mod battery;
+pub mod battery;
 pub mod checksum;
 pub mod cue;
 pub mod cushion;
@@ -23,7 +23,7 @@ mod volume;
 pub mod walk;
 pub mod wav;
 
-pub use battery::{BatteryConfig, BatteryLevel, BatteryModel};
+pub use battery::{BatteryConfig, BatteryLevel, BatteryModel, BatterySampler};
 pub use led::{brightness, colour_for, led_for, LedBrightness, PlaybackKind, FULL_BRIGHTNESS};
 pub use playback::{ContentIndex, Freshness, Playback, Unavailable};
 pub use types::*;
@@ -60,12 +60,9 @@ pub enum Event {
     EarUp(Ear, Millis),
     TagPresent(TagUid),
     TagAbsent,
-    /// Battery voltage in millivolts, and whether the box was drawing playback
-    /// current when it was sampled.
-    Battery {
-        pack_mv: u16,
-        under_load: bool,
-    },
+    /// The pack voltage to judge, in millivolts, from [`BatterySampler`]:
+    /// every two minutes.
+    Battery(u32),
     Charger(bool),
     /// The story played to its end. Sent by the playback task.
     PlaybackEnded,
@@ -187,6 +184,9 @@ pub struct Core {
     battery: BatteryModel,
     playback: Playback,
     charging: bool,
+    /// Set by the first charger reading, which is not a change: the box may
+    /// have been on the charger all along.
+    charger_seen: bool,
     ear_down: [Option<Millis>; 2],
     /// Set when a hold has already skipped a chapter, so the release that
     /// follows does nothing.
@@ -194,9 +194,6 @@ pub struct Core {
     led: LedState,
     last_activity: Millis,
     last_tick: Millis,
-    /// Set once the empty-battery shutdown has been requested, so it is
-    /// requested once and not on every later battery reading.
-    announced_shutdown: bool,
     /// Set once the idle timeout has asked the box to park, so it asks once
     /// and not on every tick.
     ///
@@ -265,13 +262,13 @@ impl Core {
             battery: BatteryModel::new(config.battery),
             playback: Playback::new(),
             charging: false,
+            charger_seen: false,
             ear_down: [None, None],
             ear_spent: [false, false],
             ears_skip: true,
             led: LedState::Booting,
             last_activity: 0,
             last_tick: 0,
-            announced_shutdown: false,
             asked_to_park: false,
             externally_in_use: false,
             last_jump: None,
@@ -350,13 +347,10 @@ impl Core {
     /// Whether the box is busy with anything.
     ///
     /// A download counts: a whole story takes longer to download than the
-    /// idle timeout.
-    ///
-    /// Charging counts because the charger cannot wake the box, so a box
-    /// parked while plugged in could not be woken by it.
+    /// idle timeout. Charging does not: the charger wakes the box, so a box
+    /// on it sleeps when idle, as on stock.
     fn in_use(&self) -> bool {
-        self.charging
-            || self.externally_in_use
+        self.externally_in_use
             || matches!(
                 self.playback.kind(),
                 PlaybackKind::Playing | PlaybackKind::Fetching
@@ -465,14 +459,9 @@ impl Core {
                 extend(actions, self.playback.on_content_missing(tag, why));
             }
 
-            Event::Battery {
-                pack_mv,
-                under_load,
-            } => self.handle_battery(pack_mv, under_load, actions),
+            Event::Battery(pack_mv) => self.handle_battery(pack_mv, actions),
 
-            Event::Charger(on) => {
-                self.charging = on;
-            }
+            Event::Charger(on) => self.handle_charger(on, actions),
 
             Event::PlaybackEnded => extend(actions, self.playback.on_playback_ended()),
 
@@ -614,23 +603,39 @@ impl Core {
         });
     }
 
-    /// Warns when the level settles into Low or Critical (warning on both
-    /// catches a fast drop that skips Low), then shuts down at the hard
-    /// cutoff, not at Critical.
-    ///
-    /// `must_shut_down` stays true once set (a battery whose voltage recovers
-    /// without load is still empty), so only act on the first time it
-    /// becomes true.
-    fn handle_battery(&mut self, pack_mv: u16, under_load: bool, actions: &mut Actions) {
-        if let Some(BatteryLevel::Low | BatteryLevel::Critical) =
-            self.battery.update(pack_mv, under_load)
-        {
-            let _ = actions.push(Action::PlayPrompt(Prompt::BatteryLow));
+    /// Warns when the battery falls low, and when it falls critical says so and
+    /// powers off, as stock firmware does. Each happens once: the level only
+    /// changes back up.
+    fn handle_battery(&mut self, pack_mv: u32, actions: &mut Actions) {
+        match self.battery.judge(pack_mv, self.charging) {
+            Some(BatteryLevel::Low) => {
+                let _ = actions.push(Action::PlayPrompt(Prompt::BatteryLow));
+            }
+            Some(BatteryLevel::Critical) => {
+                let _ = actions.push(Action::PlayPrompt(Prompt::BatteryCritical));
+                let _ = actions.push(Action::PowerOff(PowerOffReason::PackEmpty));
+            }
+            Some(BatteryLevel::Ok) | None => {}
         }
-        if self.battery.must_shut_down() && !self.announced_shutdown {
-            self.announced_shutdown = true;
-            let _ = actions.push(Action::PlayPrompt(Prompt::BatteryCritical));
-            let _ = actions.push(Action::PowerOff(PowerOffReason::PackEmpty));
+    }
+
+    /// Plugging in clears a low battery and plays the charger tone, as stock
+    /// firmware does. Unplugging is judged by the next battery reading,
+    /// which [`BatterySampler`] takes at once.
+    ///
+    /// A change is activity, as a press is; the reading every two seconds is
+    /// not.
+    fn handle_charger(&mut self, on: bool, actions: &mut Actions) {
+        let changed = on != self.charging && self.charger_seen;
+        let plugged_in = changed && on;
+        if changed {
+            self.last_activity = self.last_tick;
+        }
+        self.charging = on;
+        self.charger_seen = true;
+        if plugged_in {
+            self.battery.note_plugged_in();
+            let _ = actions.push(Action::PlayCue(cue::Cue::ChargerIn));
         }
     }
 
@@ -688,24 +693,9 @@ mod tests {
         }
     }
 
-    /// A core with fixed battery thresholds, not the shipped calibration.
-    ///
-    /// These tests are about what the core does with a battery level, not
-    /// about the real battery's voltages, so recalibrating the battery must not
-    /// change them.
+    /// A core as the box starts it, with stock's battery thresholds.
     fn core() -> Core {
-        Core::new(CoreConfig {
-            battery: BatteryConfig {
-                full_mv: 3_900,
-                ok_mv: 3_500,
-                low_mv: 3_200,
-                cutoff_mv: 3_000,
-                load_offset_mv: 150,
-                hysteresis_mv: 60,
-                readings_to_agree: 4,
-            },
-            ..CoreConfig::default()
-        })
+        Core::new(CoreConfig::default())
     }
 
     /// A core playing a story, placed at boot.
@@ -733,16 +723,13 @@ mod tests {
         c.handle(Event::EarHeld(ear, at + 600), &Index)
     }
 
-    fn battery_reading(pack_mv: u16) -> Event {
-        Event::Battery {
-            pack_mv,
-            under_load: false,
-        }
+    fn battery_reading(pack_mv: u32) -> Event {
+        Event::Battery(pack_mv)
     }
 
     /// Feeds the same battery reading `times` times and counts the low-battery
     /// warnings they asked for.
-    fn low_warnings(c: &mut Core, pack_mv: u16, times: usize) -> usize {
+    fn low_warnings(c: &mut Core, pack_mv: u32, times: usize) -> usize {
         (0..times)
             .map(|_| c.handle(battery_reading(pack_mv), &Index))
             .map(|actions| {
@@ -1294,10 +1281,10 @@ mod tests {
         ));
     }
 
-    /// The charger cannot wake the box, so a box parked while charging
-    /// overnight could not be woken by it.
+    /// The charger wakes the box, so a box on it sleeps when idle, as on
+    /// stock.
     #[test]
-    fn a_charging_box_does_not_park_itself() {
+    fn a_charging_box_parks_itself_when_idle_too() {
         // Given
         let mut c = core();
         c.handle(Event::Tick(0), &Index);
@@ -1307,33 +1294,25 @@ mod tests {
         let actions = c.handle(Event::Tick(IDLE_MS + 1), &Index);
 
         // Then
-        assert!(!contains(&actions, Action::PowerOff(PowerOffReason::Idle)));
+        assert!(contains(&actions, Action::PowerOff(PowerOffReason::Idle)));
     }
 
-    /// Unplugging the charger is not activity, but it starts the idle
-    /// countdown, because charging kept the box in use until then.
+    /// The reading every two seconds is not activity, but a change is.
     #[test]
-    fn unplugging_the_charger_starts_the_countdown() {
-        // Given: an hour on the charger, then unplugged
+    fn plugging_the_charger_in_restarts_the_countdown() {
+        // Given: off the charger since boot
         let mut c = core();
         c.handle(Event::Tick(0), &Index);
-        c.handle(Event::Charger(true), &Index);
-        c.handle(Event::Tick(60 * 60 * 1_000), &Index);
+        c.handle(Event::Charger(false), &Index);
+        c.handle(Event::Tick(4 * 60 * 1_000), &Index);
         c.handle(Event::Charger(false), &Index);
 
-        // When
-        let a_second_later = c.handle(Event::Tick(60 * 60 * 1_000 + 1_000), &Index);
-        let a_timeout_later = c.handle(Event::Tick(65 * 60 * 1_000 + 1), &Index);
+        // When: plugged in a minute before the timeout
+        c.handle(Event::Charger(true), &Index);
+        let actions = c.handle(Event::Tick(IDLE_MS + 1), &Index);
 
         // Then
-        assert!(!contains(
-            &a_second_later,
-            Action::PowerOff(PowerOffReason::Idle)
-        ));
-        assert!(contains(
-            &a_timeout_later,
-            Action::PowerOff(PowerOffReason::Idle)
-        ));
+        assert!(!contains(&actions, Action::PowerOff(PowerOffReason::Idle)));
     }
 
     #[test]
@@ -1352,108 +1331,136 @@ mod tests {
     /// The box announces the shutdown, then shuts down, each exactly once and
     /// not again on later readings.
     #[test]
-    fn a_pack_reaching_critical_announces_it_and_stops_once() {
+    fn a_pack_falling_critical_announces_it_and_stops_once() {
         // Given
         let mut c = core();
 
-        // When: enough readings to agree, and one more
-        let batches = [(); 5].map(|_| c.handle(battery_reading(2_900), &Index));
+        // When: below stock's 3,601 mV, judged several times
+        let batches = [(); 3].map(|_| c.handle(battery_reading(3_590), &Index));
 
         // Then
-        let stops: Vec<&Actions, 5> = batches
+        let stops: Vec<&Actions, 3> = batches
             .iter()
             .filter(|actions| contains(actions, Action::PowerOff(PowerOffReason::PackEmpty)))
             .collect();
-        assert_eq!(
-            stops.len(),
-            1,
-            "announced and acted on once, not per reading"
-        );
+        assert_eq!(stops.len(), 1, "acted on once, not per reading");
         assert!(
             contains(stops[0], Action::PlayPrompt(Prompt::BatteryCritical)),
             "it should say so in the same breath"
         );
     }
 
-    /// 3_250 mV is above `low_mv` (3200), so it settles into the Low bucket
-    /// rather than Critical.
+    /// Below stock's 3,670 mV.
     #[test]
-    fn a_pack_falling_to_low_warns_once() {
+    fn a_pack_falling_low_warns_once() {
         // Given
         let mut c = core();
 
         // When
-        let warnings = low_warnings(&mut c, 3_250, 8);
+        let warnings = low_warnings(&mut c, 3_650, 4);
 
         // Then
         assert_eq!(warnings, 1);
     }
 
-    /// The Critical bucket starts at `low_mv` (3200) and the hard cutoff is at
-    /// 3000. Between them the box warns but does not shut down.
     #[test]
-    fn the_critical_bucket_above_the_cutoff_warns_without_stopping() {
+    fn a_low_pack_that_falls_critical_still_powers_off() {
         // Given
         let mut c = core();
+        low_warnings(&mut c, 3_650, 1);
 
         // When
-        let mut seen: Vec<Action, 48> = Vec::new();
-        for _ in 0..6 {
-            seen.extend(c.handle(battery_reading(3_100), &Index));
-        }
+        let actions = c.handle(battery_reading(3_590), &Index);
 
         // Then
-        assert!(
-            seen.contains(&Action::PlayPrompt(Prompt::BatteryLow)),
-            "3100 mV is low enough to warn about"
-        );
-        assert!(
-            !seen.contains(&Action::PowerOff(PowerOffReason::PackEmpty)),
-            "but 3100 mV is above the 3000 mV cutoff, so nothing stops"
-        );
-        assert!(
-            !seen.contains(&Action::PlayPrompt(Prompt::BatteryCritical)),
-            "and announcing a shutdown that is not happening would be a lie"
-        );
+        assert!(contains(
+            &actions,
+            Action::PowerOff(PowerOffReason::PackEmpty)
+        ));
     }
 
-    /// Settling into Low warns once; falling further into Critical warns
+    /// Recovering, at stock's 3,701 mV, makes no sound, but a later drop warns
     /// again.
-    #[test]
-    fn a_pack_that_falls_further_is_warned_about_again() {
-        // Given
-        let mut c = core();
-        assert_eq!(
-            low_warnings(&mut c, 3_250, 4),
-            1,
-            "settling into Low warns once"
-        );
-
-        // When
-        let warnings = low_warnings(&mut c, 3_100, 4);
-
-        // Then
-        assert_eq!(warnings, 1, "falling on into Critical warns again");
-    }
-
-    /// A recovering battery makes no sound, but a later drop warns again.
     #[test]
     fn recovering_is_silent_but_arms_the_warning_again() {
         // Given
         let mut c = core();
-        assert_eq!(low_warnings(&mut c, 3_250, 4), 1);
+        assert_eq!(low_warnings(&mut c, 3_650, 1), 1);
 
-        // When: 3_700 is above the Ok threshold plus hysteresis, so the level
-        // rises again; then it falls back
-        let recovering = low_warnings(&mut c, 3_700, 4);
-        let falling_again = low_warnings(&mut c, 3_250, 4);
+        // When
+        let recovering = low_warnings(&mut c, 3_701, 1);
+        let falling_again = low_warnings(&mut c, 3_650, 1);
 
         // Then
         assert_eq!(recovering, 0, "recovering must not warn");
-        assert_eq!(
-            falling_again, 1,
-            "falling low again after recovery warns again"
-        );
+        assert_eq!(falling_again, 1, "falling low again warns again");
+    }
+
+    fn charger_tones(actions: &Actions) -> usize {
+        actions
+            .iter()
+            .filter(|&&a| a == Action::PlayCue(Cue::ChargerIn))
+            .count()
+    }
+
+    /// Stock's tone 8.
+    #[test]
+    fn plugging_the_charger_in_plays_its_tone_once() {
+        // Given
+        let mut c = core();
+        c.handle(Event::Charger(false), &Index);
+
+        // When: plugged in, then still in at the next reading
+        let tones = [true, true].map(|on| charger_tones(&c.handle(Event::Charger(on), &Index)));
+
+        // Then
+        assert_eq!(tones, [1, 0]);
+    }
+
+    /// The first reading after boot is not a change: the box may have been
+    /// on the charger all along.
+    #[test]
+    fn a_box_started_on_the_charger_plays_no_tone() {
+        // Given
+        let mut c = core();
+
+        // When
+        let actions = c.handle(Event::Charger(true), &Index);
+
+        // Then
+        assert_eq!(charger_tones(&actions), 0);
+    }
+
+    #[test]
+    fn plugging_in_lets_a_low_battery_warn_again_later() {
+        // Given: warned low, then charged
+        let mut c = core();
+        c.handle(Event::Charger(false), &Index);
+        low_warnings(&mut c, 3_650, 1);
+        c.handle(Event::Charger(true), &Index);
+        c.handle(Event::Charger(false), &Index);
+
+        // When
+        let warnings = low_warnings(&mut c, 3_650, 1);
+
+        // Then
+        assert_eq!(warnings, 1);
+    }
+
+    #[test]
+    fn a_pack_on_the_charger_is_not_judged_low_or_critical() {
+        // Given
+        let mut c = core();
+        c.handle(Event::Charger(true), &Index);
+
+        // When
+        let actions = [3_650, 3_590].map(|mv| c.handle(battery_reading(mv), &Index));
+
+        // Then
+        assert!(actions.iter().all(|a| {
+            !contains(a, Action::PlayPrompt(Prompt::BatteryLow))
+                && !contains(a, Action::PowerOff(PowerOffReason::PackEmpty))
+        }));
     }
 
     #[test]
