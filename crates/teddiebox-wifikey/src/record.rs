@@ -47,6 +47,11 @@ impl Stored {
     pub fn key_for(&self, ssid: &[u8], passphrase: &[u8]) -> Option<&Psk> {
         (self.ssid() == ssid && self.check == crc_of(passphrase)).then_some(&self.psk)
     }
+
+    /// The record this was read from, to write back.
+    pub fn record(&self) -> [u8; RECORD] {
+        record(self.ssid(), self.check, &self.psk)
+    }
 }
 
 fn crc_of(bytes: &[u8]) -> u32 {
@@ -60,16 +65,21 @@ pub fn render(ssid: &[u8], passphrase: &[u8], psk: &Psk) -> Result<[u8; RECORD],
     if ssid.len() > MAX_SSID {
         return Err(RecordError::SsidTooLong);
     }
+    Ok(record(ssid, crc_of(passphrase), psk))
+}
+
+/// The record for an SSID no longer than [`MAX_SSID`].
+fn record(ssid: &[u8], check: u32, psk: &Psk) -> [u8; RECORD] {
     let mut raw = [0u8; RECORD];
     raw[0..4].copy_from_slice(&MAGIC);
     raw[4..6].copy_from_slice(&VERSION.to_le_bytes());
     raw[6] = ssid.len() as u8;
     raw[8..8 + ssid.len()].copy_from_slice(ssid);
-    raw[40..44].copy_from_slice(&crc_of(passphrase).to_le_bytes());
+    raw[40..44].copy_from_slice(&check.to_le_bytes());
     raw[44..76].copy_from_slice(psk.as_bytes());
     let crc = crc_of(&raw[..76]);
     raw[76..80].copy_from_slice(&crc.to_le_bytes());
-    Ok(raw)
+    raw
 }
 
 /// Reads a record back, refusing anything this firmware did not write whole.
