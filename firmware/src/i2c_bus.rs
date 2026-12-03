@@ -10,6 +10,7 @@ use embassy_futures::select::select;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
+use embedded_hal_bus::i2c::RefCellDevice;
 use esp_hal::gpio::{Level, Output};
 use esp_hal::i2c::master::I2c;
 use lis3dh::{clamped_threshold, regs as lis, ClickAxes, ClickAxis, ClickConfig, Lis3dh};
@@ -23,6 +24,10 @@ use crate::{inputs, park_task, PARKED};
 /// The bus every codec and accelerometer call in this file runs over.
 type Bus = I2c<'static, esp_hal::Blocking>;
 
+/// One device's share of [`Bus`]. The codec and the accelerometer each hold
+/// one for as long as the task runs.
+type Device<'a> = RefCellDevice<'a, Bus>;
+
 /// Brings up the codec, then finds the accelerometer, runs its click
 /// detection, and sends [`Event::Slap`] when a click is on the axis
 /// `board::side_for_click` maps to a side. Also handles codec requests from
@@ -33,7 +38,8 @@ type Bus = I2c<'static, esp_hal::Blocking>;
 /// no slaps, but the codec is still served.
 #[embassy_executor::task]
 pub(crate) async fn i2c_bus(i2c: I2c<'static, esp_hal::Blocking>, mut reset: Output<'static>) {
-    let (mut holder, mut dac_delay, mut slap) = bring_up_bus(i2c, &mut reset).await;
+    let bus = RefCell::new(i2c);
+    let (mut accel, mut dac, mut dac_delay, mut slap) = bring_up_bus(&bus, &mut reset).await;
 
     // Starts at the limit, so the first pass reads the headset register at
     // once: a box that boots with headphones in should know within the first
@@ -60,16 +66,16 @@ pub(crate) async fn i2c_bus(i2c: I2c<'static, esp_hal::Blocking>, mut reset: Out
 
         let speaker = SPEAKER_REQUEST.swap(0, Ordering::Relaxed);
         if let request @ (SPEAKER_MUTE | SPEAKER_UNMUTE | SPEAKER_RESUME) = speaker {
-            holder = handle_speaker(holder, &mut dac_delay, request);
+            handle_speaker(fresh(&mut dac), &mut dac_delay, request);
             continue;
         }
         if HEADPHONE_REPORT.swap(false, Ordering::Relaxed) {
-            holder = handle_headphone_report(holder);
+            handle_headphone_report(fresh(&mut dac));
             continue;
         }
         let volume = VOLUME_REQUEST.swap(NO_VOLUME, Ordering::Relaxed);
         if volume != NO_VOLUME {
-            holder = handle_volume(holder, volume);
+            handle_volume(fresh(&mut dac), volume);
             continue;
         }
         let output = OUTPUT_REQUEST.swap(0, Ordering::Relaxed);
@@ -77,21 +83,19 @@ pub(crate) async fn i2c_bus(i2c: I2c<'static, esp_hal::Blocking>, mut reset: Out
             continue;
         }
         if let request @ (OUTPUT_DOWN | OUTPUT_UP) = output {
-            holder = handle_output(holder, &mut dac_delay, request);
+            handle_output(fresh(&mut dac), &mut dac_delay, request);
             continue;
         }
         if CODEC_POWER_DOWN.swap(false, Ordering::Relaxed) {
-            holder = handle_power_down(holder, &mut dac_delay);
+            handle_power_down(fresh(&mut dac), &mut dac_delay);
             continue;
         }
         if CODEC_REINIT.swap(false, Ordering::Relaxed) {
-            holder = handle_reinit(holder, &mut dac_delay);
+            handle_reinit(fresh(&mut dac), &mut dac_delay);
             continue;
         }
         if CODEC_SHUTDOWN.load(Ordering::Relaxed) {
-            let bus = holder.into_bus();
-            let mut dac = Tlv320Dac3100::new(bus, tlv320dac3100::DEFAULT_ADDRESS);
-            match dac.power_down(&mut dac_delay) {
+            match fresh(&mut dac).power_down(&mut dac_delay) {
                 Ok(()) => esp_println::println!("teddiebox: codec quiet"),
                 Err(tlv320dac3100::Error::StillPowered) => {
                     esp_println::println!("teddiebox: codec output stages still powered")
@@ -103,7 +107,7 @@ pub(crate) async fn i2c_bus(i2c: I2c<'static, esp_hal::Blocking>, mut reset: Out
             return;
         }
 
-        if let Some(accel) = holder.accel() {
+        if let Some(accel) = &mut accel {
             handle_click(accel, slap.confirmed, &mut slap_refractory);
             slap_refractory = slap_refractory.saturating_sub(1);
             slap.rearm(accel);
@@ -112,8 +116,8 @@ pub(crate) async fn i2c_bus(i2c: I2c<'static, esp_hal::Blocking>, mut reset: Out
         since_detect += 1;
         if since_detect >= HEADSET_DETECT_EVERY {
             since_detect = 0;
-            holder = poll_headset(
-                holder,
+            poll_headset(
+                fresh(&mut dac),
                 &mut last_detect,
                 &mut detect_failed,
                 &mut detect_dropped,
@@ -130,11 +134,16 @@ pub(crate) async fn i2c_bus(i2c: I2c<'static, esp_hal::Blocking>, mut reset: Out
 
 /// Resets the codec, configures it, then finds and starts the accelerometer.
 ///
-/// The bus is left bare if no accelerometer answered or it would not start.
-async fn bring_up_bus(
-    i2c: Bus,
+/// The accelerometer is `None` if none answered or it would not start.
+async fn bring_up_bus<'a>(
+    bus: &'a RefCell<Bus>,
     reset: &mut Output<'static>,
-) -> (Holder, esp_hal::delay::Delay, SlapArm) {
+) -> (
+    Option<Lis3dh<Device<'a>>>,
+    Tlv320Dac3100<Device<'a>>,
+    esp_hal::delay::Delay,
+    SlapArm,
+) {
     // Reset the codec first: it may still be running, half-configured, from
     // before the last reboot.
     let hold = board::dac_reset(true);
@@ -144,11 +153,8 @@ async fn bring_up_bus(
     reset.set_level(if run.high { Level::High } else { Level::Low });
     Timer::after(Duration::from_millis(10)).await;
 
-    let mut bus = i2c;
-
-    // The codec first: it is configured once, then the bus goes to the
-    // accelerometer, which uses it continuously.
-    let mut dac = Tlv320Dac3100::new(bus, tlv320dac3100::DEFAULT_ADDRESS);
+    // The codec first: the accelerometer is started once it is configured.
+    let mut dac = Tlv320Dac3100::new(RefCellDevice::new(bus), tlv320dac3100::DEFAULT_ADDRESS);
     let mut dac_delay = esp_hal::delay::Delay::new();
     match dac
         .reset()
@@ -183,85 +189,30 @@ async fn bring_up_bus(
             "teddiebox: codec did not answer — check board::DAC_RESET_RUNS_HIGH"
         ),
     }
-    bus = dac.release();
-    let mut address = None;
-
-    for candidate in [lis::ADDRESS_SA0_LOW, lis::ADDRESS_SA0_HIGH] {
-        let mut probe = Lis3dh::new(bus, candidate);
-        let present = matches!(probe.is_present(), Ok(true));
-        bus = probe.release();
-        if present {
-            address = Some(candidate);
-            break;
-        }
-    }
-
-    let mut slap = SlapArm::new();
-    let Some(address) = address else {
+    let Some(address) = [lis::ADDRESS_SA0_LOW, lis::ADDRESS_SA0_HIGH]
+        .into_iter()
+        .find(|&candidate| {
+            matches!(
+                Lis3dh::new(RefCellDevice::new(bus), candidate).is_present(),
+                Ok(true)
+            )
+        })
+    else {
         esp_println::println!("teddiebox: no LIS3DH at 0x18 or 0x19");
-        return (Holder::Bare(bus), dac_delay, slap);
+        return (None, dac, dac_delay, SlapArm::new());
     };
 
     esp_println::println!("teddiebox: LIS3DH at {address:#04x}");
-    let mut accel = Lis3dh::new(bus, address);
+    let mut accel = Lis3dh::new(RefCellDevice::new(bus), address);
     if accel.init().is_err() {
         esp_println::println!("teddiebox: LIS3DH would not start");
-        return (Holder::Bare(accel.release()), dac_delay, slap);
+        return (None, dac, dac_delay, SlapArm::new());
     }
 
+    let mut slap = SlapArm::new();
     slap.arm_initial(&mut accel);
 
-    (Holder::Accel { accel, address }, dac_delay, slap)
-}
-
-/// What holds the bus between codec calls: the accelerometer when one
-/// started, otherwise the bare bus.
-enum Holder {
-    Accel { accel: Lis3dh<Bus>, address: u8 },
-    Bare(Bus),
-}
-
-impl Holder {
-    fn accel(&mut self) -> Option<&mut Lis3dh<Bus>> {
-        match self {
-            Holder::Accel { accel, .. } => Some(accel),
-            Holder::Bare(_) => None,
-        }
-    }
-
-    /// Gives the bus to the codec, keeping the accelerometer's address, if
-    /// any, for [`Holder::reclaim`]. Not generic, so the many codec requests
-    /// share one copy.
-    #[inline(never)]
-    fn lend(self) -> (Tlv320Dac3100<Bus>, Option<u8>) {
-        let address = match &self {
-            Holder::Accel { address, .. } => Some(*address),
-            Holder::Bare(_) => None,
-        };
-        let dac = Tlv320Dac3100::new(self.into_bus(), tlv320dac3100::DEFAULT_ADDRESS);
-        (dac, address)
-    }
-
-    /// Takes the bus back from the codec, for the accelerometer if there is
-    /// one.
-    #[inline(never)]
-    fn reclaim(dac: Tlv320Dac3100<Bus>, address: Option<u8>) -> Holder {
-        let bus = dac.release();
-        match address {
-            Some(address) => Holder::Accel {
-                accel: Lis3dh::new(bus, address),
-                address,
-            },
-            None => Holder::Bare(bus),
-        }
-    }
-
-    fn into_bus(self) -> Bus {
-        match self {
-            Holder::Accel { accel, .. } => accel.release(),
-            Holder::Bare(bus) => bus,
-        }
-    }
+    (Some(accel), dac, dac_delay, slap)
 }
 
 /// The accelerometer's click detector, re-armed whenever the console changes
@@ -303,7 +254,7 @@ impl SlapArm {
     /// Arms the accelerometer for the first time. Its own failure message,
     /// distinct from a later re-arm's: the box has not yet said anything
     /// about slap detection.
-    fn arm_initial(&mut self, accel: &mut Lis3dh<Bus>) {
+    fn arm_initial(&mut self, accel: &mut Lis3dh<Device<'_>>) {
         match accel.enable_click(self.config()) {
             Ok(()) => {
                 self.armed = true;
@@ -323,7 +274,7 @@ impl SlapArm {
 
     /// Re-arms the accelerometer if the console changed the threshold or
     /// time limit, or the last write failed.
-    fn rearm(&mut self, accel: &mut Lis3dh<Bus>) {
+    fn rearm(&mut self, accel: &mut Lis3dh<Device<'_>>) {
         let wanted = SLAP_THRESHOLD.load(Ordering::Relaxed);
         let wanted_limit = SLAP_TIME_LIMIT.load(Ordering::Relaxed);
         if self.armed && wanted == self.threshold && wanted_limit == self.limit {
@@ -362,21 +313,25 @@ impl SlapArm {
     }
 }
 
-/// Hands the codec sole use of the bus for one operation, then gives it back
-/// to its holder. Every codec request is exactly this dance around a
-/// different codec call, so it only has to be got right once.
-fn with_codec<R>(holder: Holder, f: impl FnOnce(&mut Tlv320Dac3100<Bus>) -> R) -> (Holder, R) {
-    let (mut dac, address) = holder.lend();
-    let result = f(&mut dac);
-    (Holder::reclaim(dac, address), result)
+/// The codec, ready for one request.
+///
+/// The page the codec has selected is forgotten first, so every request
+/// selects it again: the codec's rail can drop under the driver.
+fn fresh<'d, 'a>(dac: &'d mut Tlv320Dac3100<Device<'a>>) -> &'d mut Tlv320Dac3100<Device<'a>> {
+    dac.invalidate_page();
+    dac
 }
 
-fn handle_speaker(holder: Holder, delay: &mut esp_hal::delay::Delay, request: u8) -> Holder {
-    let (holder, outcome) = with_codec(holder, |dac| match request {
+fn handle_speaker(
+    dac: &mut Tlv320Dac3100<Device<'_>>,
+    delay: &mut esp_hal::delay::Delay,
+    request: u8,
+) {
+    let outcome = match request {
         SPEAKER_RESUME => dac.resume_speaker(delay),
         SPEAKER_UNMUTE => dac.unmute_speaker(delay),
         _ => dac.mute_speaker(),
-    });
+    };
     match outcome {
         Ok(()) => esp_println::println!(
             "teddiebox: speaker {}",
@@ -388,14 +343,12 @@ fn handle_speaker(holder: Holder, delay: &mut esp_hal::delay::Delay, request: u8
         ),
         Err(_) => esp_println::println!("teddiebox: speaker would not change"),
     }
-    holder
 }
 
-fn handle_headphone_report(holder: Holder) -> Holder {
-    let (holder, reading) = with_codec(holder, |dac| {
-        dac.headset_detect_raw()
-            .and_then(|detect| Ok((detect, dac.headset_status_raw()?)))
-    });
+fn handle_headphone_report(dac: &mut Tlv320Dac3100<Device<'_>>) {
+    let reading = dac
+        .headset_detect_raw()
+        .and_then(|detect| Ok((detect, dac.headset_status_raw()?)));
     match reading {
         // `detect` is register 67: D7 means detection is on, and D6-D5
         // show the last headset type, even after it is removed. `status`
@@ -419,28 +372,27 @@ fn handle_headphone_report(holder: Holder) -> Holder {
         ),
         Err(_) => esp_println::println!("teddiebox: headset detect unreadable"),
     }
-    holder
 }
 
-fn handle_volume(holder: Holder, volume: i8) -> Holder {
-    let (holder, outcome) = with_codec(holder, |dac| dac.set_volume_db(volume));
-    match outcome {
+fn handle_volume(dac: &mut Tlv320Dac3100<Device<'_>>, volume: i8) {
+    match dac.set_volume_db(volume) {
         Ok(()) => esp_println::println!("teddiebox: codec volume {volume} dB"),
         Err(_) => esp_println::println!("teddiebox: codec volume would not change"),
     }
-    holder
 }
 
-fn handle_output(holder: Holder, delay: &mut esp_hal::delay::Delay, request: u8) -> Holder {
+fn handle_output(
+    dac: &mut Tlv320Dac3100<Device<'_>>,
+    delay: &mut esp_hal::delay::Delay,
+    request: u8,
+) {
     let up = request == OUTPUT_UP;
     let speaker = !HEADPHONES_IN.load(Ordering::Relaxed);
-    let (holder, outcome) = with_codec(holder, |dac| {
-        if up {
-            dac.start_output(delay, speaker)
-        } else {
-            dac.stop_output()
-        }
-    });
+    let outcome = if up {
+        dac.start_output(delay, speaker)
+    } else {
+        dac.stop_output()
+    };
     match outcome {
         Ok(()) => {
             OUTPUT_IS_UP.store(up, Ordering::Relaxed);
@@ -458,43 +410,37 @@ fn handle_output(holder: Holder, delay: &mut esp_hal::delay::Delay, request: u8)
             esp_println::println!("teddiebox: codec output would not change")
         }
     }
-    holder
 }
 
-fn handle_power_down(holder: Holder, delay: &mut esp_hal::delay::Delay) -> Holder {
-    let (holder, outcome) = with_codec(holder, |dac| dac.power_down(delay));
-    match outcome {
+fn handle_power_down(dac: &mut Tlv320Dac3100<Device<'_>>, delay: &mut esp_hal::delay::Delay) {
+    match dac.power_down(delay) {
         Ok(()) => {
             OUTPUT_IS_UP.store(false, Ordering::Relaxed);
             esp_println::println!("teddiebox: codec powered down")
         }
         Err(_) => esp_println::println!("teddiebox: codec would not power down"),
     }
-    holder
 }
 
-fn handle_reinit(holder: Holder, delay: &mut esp_hal::delay::Delay) -> Holder {
-    let (holder, ()) = with_codec(holder, |dac| {
-        // Power down first, so every run is a real start-up.
-        let _ = dac.power_down(delay);
-        OUTPUT_IS_UP.store(false, Ordering::Relaxed);
-        match dac.reset().and_then(|()| codec_bring_up(dac, delay)) {
-            Ok(()) => {
-                let _ = dac.set_volume_db(BOOT_VOLUME_DB);
-                match dac.power_flags() {
-                    Ok(f) => esp_println::println!(
-                        "teddiebox: codec re-inited dac_l={} class_d_l={} hpl={}",
-                        f.left_dac,
-                        f.left_class_d,
-                        f.hpl_driver
-                    ),
-                    Err(_) => esp_println::println!("teddiebox: codec flags unreadable"),
-                }
+fn handle_reinit(dac: &mut Tlv320Dac3100<Device<'_>>, delay: &mut esp_hal::delay::Delay) {
+    // Power down first, so every run is a real start-up.
+    let _ = dac.power_down(delay);
+    OUTPUT_IS_UP.store(false, Ordering::Relaxed);
+    match dac.reset().and_then(|()| codec_bring_up(dac, delay)) {
+        Ok(()) => {
+            let _ = dac.set_volume_db(BOOT_VOLUME_DB);
+            match dac.power_flags() {
+                Ok(f) => esp_println::println!(
+                    "teddiebox: codec re-inited dac_l={} class_d_l={} hpl={}",
+                    f.left_dac,
+                    f.left_class_d,
+                    f.hpl_driver
+                ),
+                Err(_) => esp_println::println!("teddiebox: codec flags unreadable"),
             }
-            Err(_) => esp_println::println!("teddiebox: codec would not re-init"),
         }
-    });
-    holder
+        Err(_) => esp_println::println!("teddiebox: codec would not re-init"),
+    }
 }
 
 /// Reads one pending click from the accelerometer, if any, and turns a click
@@ -502,7 +448,7 @@ fn handle_reinit(holder: Holder, delay: &mut esp_hal::delay::Delay) -> Holder {
 ///
 /// Always printed: clicks are rare, and this is used to calibrate.
 fn handle_click(
-    accel: &mut Lis3dh<Bus>,
+    accel: &mut Lis3dh<Device<'_>>,
     confirmed_threshold: Option<u8>,
     slap_refractory: &mut u8,
 ) {
@@ -561,15 +507,12 @@ fn handle_click(
 /// Only logged when it changes or fails, not on every poll, so a failed
 /// codec or a full input queue does not flood the console.
 fn poll_headset(
-    holder: Holder,
+    dac: &mut Tlv320Dac3100<Device<'_>>,
     last_detect: &mut bool,
     detect_failed: &mut bool,
     detect_dropped: &mut bool,
-) -> Holder {
-    // Give the bus back to its holder before acting on the result, so
-    // a full input queue cannot leave the codec holding it.
-    let (holder, reading) = with_codec(holder, |dac| dac.headphones_connected());
-    match reading {
+) {
+    match dac.headphones_connected() {
         Ok(now) if now != *last_detect => {
             *detect_failed = false;
             // `HEADPHONES_IN`, which the codec bring-up reads, is stored
@@ -599,7 +542,6 @@ fn poll_headset(
             }
         }
     }
-    holder
 }
 
 /// Scans the I2C bus once and names what answers.
