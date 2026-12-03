@@ -85,12 +85,13 @@ pub enum Event {
         speaker: VolumeLimit,
         headphones: VolumeLimit,
     },
-    /// A plug went into the headphone socket, or came out of it.
+    /// A plug went into the headphone socket, or came out of it, at the time
+    /// given.
     ///
     /// Sent by the task that polls the codec's headset-detect register. The
     /// socket has no switch the ESP32 can read, and no codec interrupt pin for
     /// it is known to work on this board.
-    Headphones(bool),
+    Headphones(bool, Millis),
 }
 
 /// Everything the firmware may be asked to do.
@@ -204,7 +205,13 @@ pub struct Core {
     last_jump: Option<Millis>,
     /// What slaps do. See [`Core::note_tilt_and_tap`].
     tilt_and_tap: TiltAndTap,
+    /// When a plug last went in or came out; see [`HEADPHONE_SLAP_GUARD_MS`].
+    headphones_changed: Option<Millis>,
 }
+
+/// How long after a headphone change a slap is ignored: plugging or pulling
+/// the plug jolts the box. Stock firmware's 2 s.
+const HEADPHONE_SLAP_GUARD_MS: Millis = 2_000;
 
 /// What slaps do: stock's "Tilt and tap" settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +268,7 @@ impl Core {
             externally_in_use: false,
             last_jump: None,
             tilt_and_tap: TiltAndTap::STOCK,
+            headphones_changed: None,
         }
     }
 
@@ -368,14 +376,14 @@ impl Core {
             | Event::EarDown(_, at)
             | Event::EarHeld(_, at)
             | Event::EarUp(_, at)
-            | Event::Slap(_, at) => at,
+            | Event::Slap(_, at)
+            | Event::Headphones(_, at) => at,
             Event::TagPresent(_)
             | Event::TagAbsent
             | Event::ContentReady(_)
             | Event::Revalidated(..)
             | Event::ContentMissing(..)
             | Event::PlaybackEnded
-            | Event::Headphones(_)
             | Event::Battery { .. }
             | Event::Charger(_)
             | Event::VolumeLimits { .. } => self.last_tick,
@@ -399,7 +407,7 @@ impl Core {
             | Event::ContentMissing(..)
             | Event::PlaybackEnded
             // Somebody plugged or unplugged something, so this is activity.
-            | Event::Headphones(_) => self.last_activity = at,
+            | Event::Headphones(..) => self.last_activity = at,
             Event::Battery { .. } | Event::Charger(_) | Event::VolumeLimits { .. } => {}
         }
     }
@@ -463,7 +471,7 @@ impl Core {
             // Change the output and its volume, nothing else. The story keeps
             // playing, so a child who pulls the plug does not lose their
             // place.
-            Event::Headphones(plugged) => self.handle_headphones(plugged, actions),
+            Event::Headphones(plugged, _) => self.handle_headphones(plugged, at, actions),
 
             Event::VolumeLimits {
                 speaker,
@@ -494,9 +502,13 @@ impl Core {
         true
     }
 
-    /// Returns `false` if slaps are off: nothing changed.
+    /// Returns `false` if slaps are off, or the slap came just after a
+    /// headphone change: nothing changed.
     fn handle_slap(&mut self, side: Side, at: Millis, actions: &mut Actions) -> bool {
-        if !self.tilt_and_tap.enabled {
+        let jolted = self
+            .headphones_changed
+            .is_some_and(|changed| at < changed + HEADPHONE_SLAP_GUARD_MS);
+        if !self.tilt_and_tap.enabled || jolted {
             return false;
         }
         let _ = actions.push(if side == self.tilt_and_tap.forward {
@@ -556,7 +568,8 @@ impl Core {
         }
     }
 
-    fn handle_headphones(&mut self, plugged: bool, actions: &mut Actions) {
+    fn handle_headphones(&mut self, plugged: bool, at: Millis, actions: &mut Actions) {
+        self.headphones_changed = Some(at);
         self.output = if plugged {
             Output::Headphones
         } else {
@@ -1498,6 +1511,34 @@ mod tests {
         assert_eq!(slaps, TiltAndTap::STOCK);
     }
 
+    /// Plugging or pulling the headphones jolts the box. Stock firmware's
+    /// guard.
+    #[test]
+    fn a_slap_within_two_seconds_of_a_headphone_change_is_ignored() {
+        // Given
+        let mut c = core();
+        c.handle(Event::Headphones(true, 10_000), &Index);
+
+        // When
+        let actions = c.handle(Event::Slap(Side::Left, 11_999), &Index);
+
+        // Then
+        assert!(actions.is_empty(), "{actions:?}");
+    }
+
+    #[test]
+    fn a_slap_two_seconds_after_a_headphone_change_skips() {
+        // Given
+        let mut c = core();
+        c.handle(Event::Headphones(false, 10_000), &Index);
+
+        // When
+        let actions = c.handle(Event::Slap(Side::Left, 12_000), &Index);
+
+        // Then
+        assert!(contains(&actions, Action::NextTrack), "{actions:?}");
+    }
+
     #[test]
     fn a_slap_on_the_right_skips_backward() {
         // Given
@@ -1518,7 +1559,7 @@ mod tests {
         let mut c = core();
 
         // When
-        let actions = c.handle(Event::Headphones(true), &Index);
+        let actions = c.handle(Event::Headphones(true, 0), &Index);
 
         // Then
         assert!(contains(&actions, Action::SetOutput(Output::Headphones)));
@@ -1530,10 +1571,10 @@ mod tests {
     fn a_jack_coming_out_brings_the_speaker_back_without_touching_playback() {
         // Given
         let mut c = core();
-        c.handle(Event::Headphones(true), &Index);
+        c.handle(Event::Headphones(true, 0), &Index);
 
         // When
-        let actions = c.handle(Event::Headphones(false), &Index);
+        let actions = c.handle(Event::Headphones(false, 0), &Index);
 
         // Then
         assert!(contains(&actions, Action::SetOutput(Output::Speaker)));
@@ -1587,7 +1628,7 @@ mod tests {
             &Index,
         );
         let speaker = c.volume();
-        c.handle(Event::Headphones(true), &Index);
+        c.handle(Event::Headphones(true, 0), &Index);
 
         // Then
         assert!(
@@ -1666,7 +1707,7 @@ mod tests {
         assert_eq!(c.volume(), Volume(8));
 
         // When
-        let actions = c.handle(Event::Headphones(true), &Index);
+        let actions = c.handle(Event::Headphones(true, 0), &Index);
 
         // Then
         assert!(contains(
@@ -1685,12 +1726,12 @@ mod tests {
         // Given: the speaker on step 8, the headphones turned down to step 7
         let mut c = core();
         assert_eq!(c.volume(), Volume(8));
-        c.handle(Event::Headphones(true), &Index);
+        c.handle(Event::Headphones(true, 0), &Index);
         tap(&mut c, Ear::Smaller, 0);
         assert_eq!(c.volume(), Volume(7));
 
         // When
-        let actions = c.handle(Event::Headphones(false), &Index);
+        let actions = c.handle(Event::Headphones(false, 0), &Index);
 
         // Then
         assert_eq!(c.volume(), Volume(8));
@@ -1709,13 +1750,13 @@ mod tests {
     fn plugging_in_again_brings_back_the_headphones_own_step() {
         // Given: the headphones turned down to step 7, then unplugged
         let mut c = core();
-        c.handle(Event::Headphones(true), &Index);
+        c.handle(Event::Headphones(true, 0), &Index);
         tap(&mut c, Ear::Smaller, 0);
         assert_eq!(c.volume(), Volume(7));
-        c.handle(Event::Headphones(false), &Index);
+        c.handle(Event::Headphones(false, 0), &Index);
 
         // When
-        let actions = c.handle(Event::Headphones(true), &Index);
+        let actions = c.handle(Event::Headphones(true, 0), &Index);
 
         // Then
         assert_eq!(c.volume(), Volume(7));
@@ -1733,7 +1774,7 @@ mod tests {
     fn an_ear_steps_the_ladder_of_whatever_is_plugged_in() {
         // Given
         let mut c = core();
-        c.handle(Event::Headphones(true), &Index);
+        c.handle(Event::Headphones(true, 0), &Index);
 
         // When
         let actions = tap(&mut c, Ear::Larger, 0);
@@ -1756,7 +1797,7 @@ mod tests {
         c.handle(Event::Tick(4 * 60 * 1_000), &Index);
 
         // When: plugged in, then a timeout after boot
-        c.handle(Event::Headphones(true), &Index);
+        c.handle(Event::Headphones(true, 4 * 60 * 1_000), &Index);
         let actions = c.handle(Event::Tick(IDLE_MS + 1), &Index);
 
         // Then

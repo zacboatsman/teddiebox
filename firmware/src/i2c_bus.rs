@@ -63,6 +63,9 @@ pub(crate) async fn i2c_bus(
         )
         .await;
         if let (Either3::Third(()), Some(motion)) = (clicked, &mut motion) {
+            // The headset first, as stock firmware does, so a plug that jolted
+            // the box reaches the reducer before its slap.
+            codec.poll_headset();
             motion.slap().await;
         }
     }

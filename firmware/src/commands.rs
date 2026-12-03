@@ -6,6 +6,7 @@
 
 use core::sync::atomic::Ordering;
 
+use embassy_time::Instant;
 use esp_hal::peripherals::LPWR;
 use teddiebox_console::Command;
 use teddiebox_core::Event;
@@ -301,7 +302,7 @@ fn force_headphones(on: bool) {
         if on { "in" } else { "out" }
     );
     if inputs::INPUT_EVENTS
-        .try_send(Event::Headphones(on))
+        .try_send(Event::Headphones(on, Instant::now().as_millis()))
         .is_err()
     {
         esp_println::println!("teddiebox: input queue full, jack change dropped");
