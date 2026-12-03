@@ -184,6 +184,9 @@ pub struct Core {
     battery: BatteryModel,
     playback: Playback,
     charging: bool,
+    /// Set by the first charger reading, which is not a change: the box may
+    /// have been on the charger all along.
+    charger_seen: bool,
     ear_down: [Option<Millis>; 2],
     /// Set when a hold has already skipped a chapter, so the release that
     /// follows does nothing.
@@ -259,6 +262,7 @@ impl Core {
             battery: BatteryModel::new(config.battery),
             playback: Playback::new(),
             charging: false,
+            charger_seen: false,
             ear_down: [None, None],
             ear_spent: [false, false],
             ears_skip: true,
@@ -460,9 +464,7 @@ impl Core {
 
             Event::Battery(pack_mv) => self.handle_battery(pack_mv, actions),
 
-            Event::Charger(on) => {
-                self.charging = on;
-            }
+            Event::Charger(on) => self.handle_charger(on, actions),
 
             Event::PlaybackEnded => extend(actions, self.playback.on_playback_ended()),
 
@@ -617,6 +619,19 @@ impl Core {
                 let _ = actions.push(Action::PowerOff(PowerOffReason::PackEmpty));
             }
             Some(BatteryLevel::Ok) | None => {}
+        }
+    }
+
+    /// Plugging in clears a low battery and plays the charger tone, as stock
+    /// firmware does. Unplugging is judged by the next battery reading,
+    /// which [`BatterySampler`] takes at once.
+    fn handle_charger(&mut self, on: bool, actions: &mut Actions) {
+        let plugged_in = on && !self.charging && self.charger_seen;
+        self.charging = on;
+        self.charger_seen = true;
+        if plugged_in {
+            self.battery.note_plugged_in();
+            let _ = actions.push(Action::PlayCue(cue::Cue::ChargerIn));
         }
     }
 
@@ -1383,6 +1398,57 @@ mod tests {
         // Then
         assert_eq!(recovering, 0, "recovering must not warn");
         assert_eq!(falling_again, 1, "falling low again warns again");
+    }
+
+    fn charger_tones(actions: &Actions) -> usize {
+        actions
+            .iter()
+            .filter(|&&a| a == Action::PlayCue(Cue::ChargerIn))
+            .count()
+    }
+
+    /// Stock's tone 8.
+    #[test]
+    fn plugging_the_charger_in_plays_its_tone_once() {
+        // Given
+        let mut c = core();
+        c.handle(Event::Charger(false), &Index);
+
+        // When: plugged in, then still in at the next reading
+        let tones = [true, true].map(|on| charger_tones(&c.handle(Event::Charger(on), &Index)));
+
+        // Then
+        assert_eq!(tones, [1, 0]);
+    }
+
+    /// The first reading after boot is not a change: the box may have been
+    /// on the charger all along.
+    #[test]
+    fn a_box_started_on_the_charger_plays_no_tone() {
+        // Given
+        let mut c = core();
+
+        // When
+        let actions = c.handle(Event::Charger(true), &Index);
+
+        // Then
+        assert_eq!(charger_tones(&actions), 0);
+    }
+
+    #[test]
+    fn plugging_in_lets_a_low_battery_warn_again_later() {
+        // Given: warned low, then charged
+        let mut c = core();
+        c.handle(Event::Charger(false), &Index);
+        low_warnings(&mut c, 3_650, 1);
+        c.handle(Event::Charger(true), &Index);
+        c.handle(Event::Charger(false), &Index);
+
+        // When
+        let warnings = low_warnings(&mut c, 3_650, 1);
+
+        // Then
+        assert_eq!(warnings, 1);
     }
 
     #[test]

@@ -67,6 +67,8 @@ impl BatterySampler {
     /// judge. Off the charger, that is the highest average since the last
     /// one, and `None` while sixteen readings are not yet in. On the charger,
     /// it is this reading alone, and plugging in starts the average afresh.
+    /// The first sample after the charger comes out also returns this reading
+    /// alone.
     pub fn sample(&mut self, adc_mv: u16, charging: bool) -> Option<u32> {
         self.samples += 1;
         let due = self.samples >= SAMPLES_PER_CHECK;
@@ -81,10 +83,16 @@ impl BatterySampler {
             }
             return due.then(|| pack_mv(adc_mv));
         }
+        let unplugged = self.on_charger;
         self.on_charger = false;
 
         if let Some(average) = self.average(adc_mv) {
             self.highest = self.highest.max(average);
+        }
+        // Stock judges a single reading as soon as the charger comes
+        // out.
+        if unplugged {
+            return Some(pack_mv(adc_mv));
         }
         if !due {
             return None;
@@ -185,6 +193,13 @@ impl BatteryModel {
         self.critical
     }
 
+    /// The charger was plugged in: a low battery is no longer low, as stock
+    /// firmware has it, so the next fall warns again. A critical battery
+    /// stays critical.
+    pub fn note_plugged_in(&mut self) {
+        self.low = false;
+    }
+
     /// Judges a pack voltage. Returns the new level only when it changed.
     ///
     /// A battery on the charger is never judged low or critical: charging
@@ -282,14 +297,17 @@ mod tests {
         assert_eq!(judged, Some(3_669));
     }
 
+    /// The charger starts the average afresh; the reading judged as it comes
+    /// out is not an average.
     #[test]
     fn nothing_is_judged_before_sixteen_readings_are_in() {
-        // Given: the charger pulled with three samples left before a check
+        // Given: the charger pulled, with two samples left before a check
         let mut sampler = BatterySampler::new();
         samples(&mut sampler, 1_000, true, 57);
+        sampler.sample(900, false);
 
         // When
-        let judged = samples(&mut sampler, 900, false, 3);
+        let judged = samples(&mut sampler, 900, false, 2);
 
         // Then
         assert_eq!(judged, None);
@@ -320,6 +338,21 @@ mod tests {
 
         // When: off the charger again, at 900 mV
         let judged = samples(&mut sampler, 900, false, 43);
+
+        // Then
+        assert_eq!(judged, Some(3_628));
+    }
+
+    /// Stock judges a single reading as soon as the charger comes
+    /// out.
+    #[test]
+    fn unplugging_judges_a_single_reading_at_once() {
+        // Given
+        let mut sampler = BatterySampler::new();
+        samples(&mut sampler, 1_000, true, 5);
+
+        // When
+        let judged = sampler.sample(900, false);
 
         // Then
         assert_eq!(judged, Some(3_628));
@@ -409,6 +442,34 @@ mod tests {
         // Then
         assert_eq!(judged, [None, None]);
         assert_eq!(m.level(), BatteryLevel::Ok);
+    }
+
+    /// Stock clears it, so the next fall warns again.
+    #[test]
+    fn plugging_in_clears_a_low_battery() {
+        // Given
+        let mut m = model();
+        m.judge(3_650, false);
+
+        // When
+        m.note_plugged_in();
+
+        // Then
+        assert_eq!(m.level(), BatteryLevel::Ok);
+        assert_eq!(m.judge(3_650, false), Some(BatteryLevel::Low));
+    }
+
+    #[test]
+    fn plugging_in_does_not_clear_a_critical_battery() {
+        // Given
+        let mut m = model();
+        m.judge(3_590, false);
+
+        // When
+        m.note_plugged_in();
+
+        // Then
+        assert!(m.must_shut_down());
     }
 
     /// A battery whose voltage recovers once the load is removed is still
