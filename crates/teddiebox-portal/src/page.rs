@@ -16,8 +16,9 @@ use heapless::Vec;
 ///
 /// The head, three for each message paragraph, three for the config form
 /// around the config, three for the certificate section around its
-/// description, and the restart form.
-const PIECES: usize = 1 + 3 * MESSAGES + 3 + 3 + 1;
+/// description, three for the status section around its text, and the
+/// restart form.
+const PIECES: usize = 1 + 3 * MESSAGES + 3 + 3 + 3 + 1;
 
 /// How many messages a page shows: one about the request, one about the card.
 pub const MESSAGES: usize = 2;
@@ -39,6 +40,7 @@ textarea{width:100%;height:60vh;font:14px ui-monospace,monospace;\
 padding:.5rem;box-sizing:border-box}\
 button{font:16px system-ui;padding:.6rem 1.2rem;margin:.75rem .5rem 0 0}\
 input{margin-top:.75rem}\
+pre{white-space:pre-wrap}\
 .error{background:#fde8e6;border-left:4px solid #c0392b;padding:.6rem;\
 margin-bottom:.75rem}\
 .notice{background:#e6f4ea;border-left:4px solid #2e7d32;padding:.6rem;\
@@ -67,6 +69,10 @@ const CA_OPEN: &str = "<h1>certificate</h1><p>cert/tcca.der: ";
 const CA_CLOSE: &str = "</p><form method=\"post\" action=\"/ca\" enctype=\"multipart/form-data\">\
 <input type=\"file\" name=\"ca\" accept=\".der\">\
 <button type=\"submit\">Write certificate</button></form>";
+
+const STATUS_OPEN: &str = "<h1>status</h1><pre>";
+
+const STATUS_CLOSE: &str = "</pre>";
 
 const RESTART: &str = "<form method=\"post\" action=\"/restart\">\
 <button type=\"submit\">Restart</button></form></body></html>";
@@ -144,12 +150,14 @@ pub enum CaOnCard {
 ///
 /// The card's bytes go in the textarea, with the first [`MESSAGES`] of
 /// `messages` above it, in order. `ca` describes the card's certificate, as
-/// [`ca_status`] words it. Nothing is copied: the pieces borrow, and the
-/// caller writes them.
+/// [`ca_status`] words it, and `status` is the box's own, as
+/// `teddiebox_core::status` words it. Nothing is copied: the pieces borrow,
+/// and the caller writes them.
 pub fn pieces<'a>(
     config: &'a [u8],
     messages: &[Message<'a>],
     ca: &'a str,
+    status: &'a str,
 ) -> Vec<Piece<'a>, PIECES> {
     let mut out = Vec::new();
     // The vector has room for all `PIECES`, so no push can fail. `let _ =`
@@ -170,6 +178,9 @@ pub fn pieces<'a>(
     let _ = out.push(Piece::Literal(CA_OPEN));
     let _ = out.push(Piece::Escaped(ca.as_bytes()));
     let _ = out.push(Piece::Literal(CA_CLOSE));
+    let _ = out.push(Piece::Literal(STATUS_OPEN));
+    let _ = out.push(Piece::Escaped(status.as_bytes()));
+    let _ = out.push(Piece::Literal(STATUS_CLOSE));
     let _ = out.push(Piece::Literal(RESTART));
     out
 }
@@ -177,8 +188,8 @@ pub fn pieces<'a>(
 /// How many bytes [`pieces`] will produce once escaped.
 ///
 /// Needed before anything is written, for the `Content-Length` header.
-pub fn length(config: &[u8], messages: &[Message<'_>], ca: &str) -> usize {
-    pieces(config, messages, ca)
+pub fn length(config: &[u8], messages: &[Message<'_>], ca: &str, status: &str) -> usize {
+    pieces(config, messages, ca, status)
         .iter()
         .map(|piece| match piece {
             Piece::Literal(text) => text.len(),
@@ -247,13 +258,16 @@ mod tests {
     use std::string::{String, ToString};
     use std::vec::Vec as StdVec;
 
+    /// A status with text that needs escaping.
+    const STATUS: &str = "card <missing> & battery 3912 mV\n";
+
     /// The whole page, assembled the way the firmware does it.
     ///
     /// The chunk is only eight bytes, just over the longest escape, so every
     /// test crosses chunk boundaries.
     fn page_of(config: &[u8], messages: &[Message<'_>], ca: &str) -> StdVec<u8> {
         let mut out = StdVec::new();
-        for piece in pieces(config, messages, ca) {
+        for piece in pieces(config, messages, ca, STATUS) {
             match piece {
                 Piece::Literal(text) => out.extend_from_slice(text.as_bytes()),
                 Piece::Escaped(bytes) => {
@@ -281,6 +295,21 @@ mod tests {
         let open = at + page[at..].find('>').unwrap() + 1;
         let close = page.find("</textarea>").unwrap();
         &page[open..close]
+    }
+
+    #[test]
+    fn the_status_appears_escaped_in_its_own_section() {
+        // Given
+        let config = b"ssid = HomeNet\n";
+
+        // When
+        let page = text_of(config, None, "missing");
+
+        // Then
+        assert!(
+            page.contains("<h1>status</h1><pre>card &lt;missing&gt; &amp; battery 3912 mV\n</pre>"),
+            "{page}"
+        );
     }
 
     #[test]
@@ -634,7 +663,7 @@ mod tests {
         for (config, message) in pages {
             for ca in ["missing", "787 bytes"] {
                 lengths.push((
-                    length(config, message.as_slice(), ca),
+                    length(config, message.as_slice(), ca, STATUS),
                     page_of(config, message.as_slice(), ca).len(),
                 ));
             }

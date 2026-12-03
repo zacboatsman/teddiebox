@@ -286,6 +286,12 @@ To put teddyCloud's CA on the SD card, choose `ca.der` under **certificate** and
 press **Write certificate**. The page then shows its size. It is used from the
 next restart.
 
+Under **status** the page shows the firmware version, the battery and the
+card's free space, and what the last run found: how deep its stack and its C
+heap went, which accelerometer answered, whether the reader and the codec did,
+and the last crash, which the box also keeps on the card as `CRASH.TXT`. The
+last run is not kept through a power loss.
+
 Setup mode also ends by itself after ten minutes.
 
 Security:
