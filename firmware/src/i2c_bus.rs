@@ -1,61 +1,41 @@
 //! The task that owns the shared I2C bus: it brings up the codec, detects
 //! slaps on the accelerometer, and carries out the codec requests (volume,
-//! speaker, output stages, register overrides) that other tasks post here.
+//! speaker, output stages, register overrides) that other tasks post to
+//! [`crate::codec`].
 
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicBool, AtomicI8, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, Ordering};
 
-use critical_section::Mutex as CsMutex;
 use embassy_futures::select::select;
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::signal::Signal;
-use embassy_time::{Duration, Instant, Timer};
+use embassy_time::{Duration, Timer};
 use embedded_hal_bus::i2c::RefCellDevice;
-use esp_hal::gpio::{Level, Output};
+use esp_hal::gpio::Output;
 use esp_hal::i2c::master::I2c;
 use lis3dh::{clamped_threshold, regs as lis, ClickAxes, ClickAxis, ClickConfig, Lis3dh};
 use teddiebox_board as board;
 use teddiebox_core::i2c as bus;
-use teddiebox_core::{db_for, Event, Output as AudioOutput, Volume, MAX_VOLUME};
-use tlv320dac3100::Tlv320Dac3100;
+use teddiebox_core::Event;
 
+use crate::codec::{self, Codec, Served};
 use crate::{inputs, park_task, PARKED};
 
-/// The bus every codec and accelerometer call in this file runs over.
-type Bus = I2c<'static, esp_hal::Blocking>;
+/// The bus every codec and accelerometer call runs over.
+pub(crate) type Bus = I2c<'static, esp_hal::Blocking>;
 
 /// One device's share of [`Bus`]. The codec and the accelerometer each hold
 /// one for as long as the task runs.
-type Device<'a> = RefCellDevice<'a, Bus>;
+pub(crate) type Device<'a> = RefCellDevice<'a, Bus>;
 
 /// Brings up the codec, then finds the accelerometer, runs its click
 /// detection, and sends [`Event::Slap`] when a click is on the axis
-/// `board::side_for_click` maps to a side. Also handles codec requests from
-/// other tasks, since this task owns the shared I2C bus.
-///
-/// Both accelerometer addresses are tried, because 0x18 is shared with the
-/// audio codec, which also answers there. Without an accelerometer there are
-/// no slaps, but the codec is still served.
+/// `board::side_for_click` maps to a side. Also carries out codec requests
+/// from other tasks, since this task owns the shared I2C bus. Without an
+/// accelerometer there are no slaps, but the codec is still served.
 #[embassy_executor::task]
 pub(crate) async fn i2c_bus(i2c: I2c<'static, esp_hal::Blocking>, mut reset: Output<'static>) {
     let bus = RefCell::new(i2c);
-    let (mut accel, mut dac, mut dac_delay, mut slap) = bring_up_bus(&bus, &mut reset).await;
-
-    // Starts at the limit, so the first pass reads the headset register at
-    // once: a box that boots with headphones in should know within the first
-    // pass, not after ~600 ms.
-    let mut since_detect: u32 = HEADSET_DETECT_EVERY;
-    // Starts matching `HEADPHONES_IN`, so booting with nothing plugged in
-    // sends no event. Kept here rather than read from the static, because
-    // `hp 1` sets the static, and a forced routing must not be undone by
-    // polls that read an unchanged register.
-    let mut last_detect = false;
-    // Only logged when it changes, not on every poll, so a failed codec does
-    // not flood the console.
-    let mut detect_failed = false;
-    // Also only logged once: with no card mounted nothing reads
-    // `INPUT_EVENTS`, so the send below would fail on every poll.
-    let mut detect_dropped = false;
+    let mut codec = Codec::bring_up(&bus, &mut reset).await;
+    let mut motion = start_accelerometer(&bus);
     let mut slap_refractory: u8 = 0;
 
     loop {
@@ -64,131 +44,35 @@ pub(crate) async fn i2c_bus(i2c: I2c<'static, esp_hal::Blocking>, mut reset: Out
             park_task().await;
         }
 
-        let speaker = SPEAKER_REQUEST.swap(0, Ordering::Relaxed);
-        if let request @ (SPEAKER_MUTE | SPEAKER_UNMUTE | SPEAKER_RESUME) = speaker {
-            handle_speaker(fresh(&mut dac), &mut dac_delay, request);
-            continue;
-        }
-        if HEADPHONE_REPORT.swap(false, Ordering::Relaxed) {
-            handle_headphone_report(fresh(&mut dac));
-            continue;
-        }
-        let volume = VOLUME_REQUEST.swap(NO_VOLUME, Ordering::Relaxed);
-        if volume != NO_VOLUME {
-            handle_volume(fresh(&mut dac), volume);
-            continue;
-        }
-        let output = OUTPUT_REQUEST.swap(0, Ordering::Relaxed);
-        if output == OUTPUT_UP && OUTPUT_IS_UP.load(Ordering::Relaxed) {
-            continue;
-        }
-        if let request @ (OUTPUT_DOWN | OUTPUT_UP) = output {
-            handle_output(fresh(&mut dac), &mut dac_delay, request);
-            continue;
-        }
-        if CODEC_POWER_DOWN.swap(false, Ordering::Relaxed) {
-            handle_power_down(fresh(&mut dac), &mut dac_delay);
-            continue;
-        }
-        if CODEC_REINIT.swap(false, Ordering::Relaxed) {
-            handle_reinit(fresh(&mut dac), &mut dac_delay);
-            continue;
-        }
-        if CODEC_SHUTDOWN.load(Ordering::Relaxed) {
-            match fresh(&mut dac).power_down(&mut dac_delay) {
-                Ok(()) => esp_println::println!("teddiebox: codec quiet"),
-                Err(tlv320dac3100::Error::StillPowered) => {
-                    esp_println::println!("teddiebox: codec output stages still powered")
-                }
-                Err(_) => esp_println::println!("teddiebox: codec would not power down"),
-            }
-            CODEC_QUIET.store(true, Ordering::Relaxed);
+        match codec.serve() {
+            Served::One => continue,
             // Only the reset follows a shutdown.
-            return;
+            Served::ShutDown => return,
+            Served::Nothing => {}
         }
 
-        if let Some(accel) = &mut accel {
+        if let Some((accel, slap)) = &mut motion {
             handle_click(accel, slap.confirmed, &mut slap_refractory);
             slap_refractory = slap_refractory.saturating_sub(1);
             slap.rearm(accel);
         }
 
-        since_detect += 1;
-        if since_detect >= HEADSET_DETECT_EVERY {
-            since_detect = 0;
-            poll_headset(
-                fresh(&mut dac),
-                &mut last_detect,
-                &mut detect_failed,
-                &mut detect_dropped,
-            );
-        }
+        codec.pass();
 
         select(
             Timer::after(Duration::from_millis(ACCEL_POLL_MS)),
-            CODEC_WAKE.wait(),
+            codec::requested(),
         )
         .await;
     }
 }
 
-/// Resets the codec, configures it, then finds and starts the accelerometer.
+/// Finds and starts the accelerometer.
 ///
-/// The accelerometer is `None` if none answered or it would not start.
-async fn bring_up_bus<'a>(
-    bus: &'a RefCell<Bus>,
-    reset: &mut Output<'static>,
-) -> (
-    Option<Lis3dh<Device<'a>>>,
-    Tlv320Dac3100<Device<'a>>,
-    esp_hal::delay::Delay,
-    SlapArm,
-) {
-    // Reset the codec first: it may still be running, half-configured, from
-    // before the last reboot.
-    let hold = board::dac_reset(true);
-    let run = board::dac_reset(false);
-    reset.set_level(if hold.high { Level::High } else { Level::Low });
-    Timer::after(Duration::from_millis(10)).await;
-    reset.set_level(if run.high { Level::High } else { Level::Low });
-    Timer::after(Duration::from_millis(10)).await;
-
-    // The codec first: the accelerometer is started once it is configured.
-    let mut dac = Tlv320Dac3100::new(RefCellDevice::new(bus), tlv320dac3100::DEFAULT_ADDRESS);
-    let mut dac_delay = esp_hal::delay::Delay::new();
-    match dac
-        .reset()
-        .and_then(|()| codec_bring_up(&mut dac, &mut dac_delay))
-    {
-        Ok(()) => {
-            esp_println::println!("teddiebox: codec configured");
-            CODEC_READY.store(true, Ordering::Relaxed);
-
-            // The start-up volume, matching the reducer's starting step (see
-            // `BOOT_VOLUME_DB`).
-            if dac.set_volume_db(BOOT_VOLUME_DB).is_err() {
-                esp_println::println!("teddiebox: codec volume not set");
-            }
-
-            // What actually powered up, not what was requested. Read after
-            // `init` has waited for the drivers' ramp; before that, HPL reads
-            // as off for 304 ms.
-            match dac.power_flags() {
-                Ok(f) => esp_println::println!(
-                    "teddiebox: codec powered dac_l={} dac_r={} class_d_l={} class_d_r={} hpl={}",
-                    f.left_dac,
-                    f.right_dac,
-                    f.left_class_d,
-                    f.right_class_d,
-                    f.hpl_driver
-                ),
-                Err(_) => esp_println::println!("teddiebox: codec flags unreadable"),
-            }
-        }
-        Err(_) => esp_println::println!(
-            "teddiebox: codec did not answer — check board::DAC_RESET_RUNS_HIGH"
-        ),
-    }
+/// Both addresses are tried, because 0x18 is shared with the audio codec,
+/// which also answers there. Returns `None` if no accelerometer answered or
+/// it would not start.
+fn start_accelerometer(bus: &RefCell<Bus>) -> Option<(Lis3dh<Device<'_>>, SlapArm)> {
     let Some(address) = [lis::ADDRESS_SA0_LOW, lis::ADDRESS_SA0_HIGH]
         .into_iter()
         .find(|&candidate| {
@@ -199,20 +83,19 @@ async fn bring_up_bus<'a>(
         })
     else {
         esp_println::println!("teddiebox: no LIS3DH at 0x18 or 0x19");
-        return (None, dac, dac_delay, SlapArm::new());
+        return None;
     };
 
     esp_println::println!("teddiebox: LIS3DH at {address:#04x}");
     let mut accel = Lis3dh::new(RefCellDevice::new(bus), address);
     if accel.init().is_err() {
         esp_println::println!("teddiebox: LIS3DH would not start");
-        return (None, dac, dac_delay, SlapArm::new());
+        return None;
     }
 
     let mut slap = SlapArm::new();
     slap.arm_initial(&mut accel);
-
-    (Some(accel), dac, dac_delay, slap)
+    Some((accel, slap))
 }
 
 /// The accelerometer's click detector, re-armed whenever the console changes
@@ -313,136 +196,6 @@ impl SlapArm {
     }
 }
 
-/// The codec, ready for one request.
-///
-/// The page the codec has selected is forgotten first, so every request
-/// selects it again: the codec's rail can drop under the driver.
-fn fresh<'d, 'a>(dac: &'d mut Tlv320Dac3100<Device<'a>>) -> &'d mut Tlv320Dac3100<Device<'a>> {
-    dac.invalidate_page();
-    dac
-}
-
-fn handle_speaker(
-    dac: &mut Tlv320Dac3100<Device<'_>>,
-    delay: &mut esp_hal::delay::Delay,
-    request: u8,
-) {
-    let outcome = match request {
-        SPEAKER_RESUME => dac.resume_speaker(delay),
-        SPEAKER_UNMUTE => dac.unmute_speaker(delay),
-        _ => dac.mute_speaker(),
-    };
-    match outcome {
-        Ok(()) => esp_println::println!(
-            "teddiebox: speaker {}",
-            match request {
-                SPEAKER_RESUME => "powered and unmuted",
-                SPEAKER_UNMUTE => "unmuted",
-                _ => "muted",
-            }
-        ),
-        Err(_) => esp_println::println!("teddiebox: speaker would not change"),
-    }
-}
-
-fn handle_headphone_report(dac: &mut Tlv320Dac3100<Device<'_>>) {
-    let reading = dac
-        .headset_detect_raw()
-        .and_then(|detect| Ok((detect, dac.headset_status_raw()?)));
-    match reading {
-        // `detect` is register 67: D7 means detection is on, and D6-D5
-        // show the last headset type, even after it is removed. `status`
-        // is register 46, whose D4 shows whether a plug is in now; this
-        // is what the box uses. The routing is the box's own state, which
-        // `hp 1` can force.
-        Ok((detect, status)) => esp_println::println!(
-            "teddiebox: headset detect {:#04x} status {:#04x}, says {}, routing to {}",
-            detect,
-            status,
-            if status & tlv320dac3100::HEADSET_INSERTED != 0 {
-                "in"
-            } else {
-                "out"
-            },
-            if HEADPHONES_IN.load(Ordering::Relaxed) {
-                "headphones"
-            } else {
-                "speaker"
-            }
-        ),
-        Err(_) => esp_println::println!("teddiebox: headset detect unreadable"),
-    }
-}
-
-fn handle_volume(dac: &mut Tlv320Dac3100<Device<'_>>, volume: i8) {
-    match dac.set_volume_db(volume) {
-        Ok(()) => esp_println::println!("teddiebox: codec volume {volume} dB"),
-        Err(_) => esp_println::println!("teddiebox: codec volume would not change"),
-    }
-}
-
-fn handle_output(
-    dac: &mut Tlv320Dac3100<Device<'_>>,
-    delay: &mut esp_hal::delay::Delay,
-    request: u8,
-) {
-    let up = request == OUTPUT_UP;
-    let speaker = !HEADPHONES_IN.load(Ordering::Relaxed);
-    let outcome = if up {
-        dac.start_output(delay, speaker)
-    } else {
-        dac.stop_output()
-    };
-    match outcome {
-        Ok(()) => {
-            OUTPUT_IS_UP.store(up, Ordering::Relaxed);
-            esp_println::println!(
-                "teddiebox: codec output {}{}",
-                if up { "up" } else { "down" },
-                if up && !speaker { " (headphones)" } else { "" }
-            )
-        }
-        Err(_) => {
-            // Counted as down whichever way it failed, so the next
-            // request reruns the whole power-up: a stray click is
-            // better than a speaker left muted until a restart.
-            OUTPUT_IS_UP.store(false, Ordering::Relaxed);
-            esp_println::println!("teddiebox: codec output would not change")
-        }
-    }
-}
-
-fn handle_power_down(dac: &mut Tlv320Dac3100<Device<'_>>, delay: &mut esp_hal::delay::Delay) {
-    match dac.power_down(delay) {
-        Ok(()) => {
-            OUTPUT_IS_UP.store(false, Ordering::Relaxed);
-            esp_println::println!("teddiebox: codec powered down")
-        }
-        Err(_) => esp_println::println!("teddiebox: codec would not power down"),
-    }
-}
-
-fn handle_reinit(dac: &mut Tlv320Dac3100<Device<'_>>, delay: &mut esp_hal::delay::Delay) {
-    // Power down first, so every run is a real start-up.
-    let _ = dac.power_down(delay);
-    OUTPUT_IS_UP.store(false, Ordering::Relaxed);
-    match dac.reset().and_then(|()| codec_bring_up(dac, delay)) {
-        Ok(()) => {
-            let _ = dac.set_volume_db(BOOT_VOLUME_DB);
-            match dac.power_flags() {
-                Ok(f) => esp_println::println!(
-                    "teddiebox: codec re-inited dac_l={} class_d_l={} hpl={}",
-                    f.left_dac,
-                    f.left_class_d,
-                    f.hpl_driver
-                ),
-                Err(_) => esp_println::println!("teddiebox: codec flags unreadable"),
-            }
-        }
-        Err(_) => esp_println::println!("teddiebox: codec would not re-init"),
-    }
-}
-
 /// Reads one pending click from the accelerometer, if any, and turns a click
 /// on the mapped side into a slap event.
 ///
@@ -502,48 +255,6 @@ fn handle_click(
     }
 }
 
-/// Polls the headset-detect register and tells the reducer when it changes.
-///
-/// Only logged when it changes or fails, not on every poll, so a failed
-/// codec or a full input queue does not flood the console.
-fn poll_headset(
-    dac: &mut Tlv320Dac3100<Device<'_>>,
-    last_detect: &mut bool,
-    detect_failed: &mut bool,
-    detect_dropped: &mut bool,
-) {
-    match dac.headphones_connected() {
-        Ok(now) if now != *last_detect => {
-            *detect_failed = false;
-            // `HEADPHONES_IN`, which the codec bring-up reads, is stored
-            // at once. `last_detect` only changes once the event is sent,
-            // so a failed send is retried on the next poll instead of
-            // leaving the reducer out of step.
-            HEADPHONES_IN.store(now, Ordering::Relaxed);
-            if inputs::INPUT_EVENTS
-                .try_send(Event::Headphones(now))
-                .is_err()
-            {
-                if !*detect_dropped {
-                    esp_println::println!("teddiebox: input queue full, jack change dropped");
-                    *detect_dropped = true;
-                }
-            } else {
-                *last_detect = now;
-                *detect_dropped = false;
-                esp_println::println!("teddiebox: headphones {}", if now { "in" } else { "out" });
-            }
-        }
-        Ok(_) => *detect_failed = false,
-        Err(_) => {
-            if !*detect_failed {
-                esp_println::println!("teddiebox: headset detect unreadable");
-                *detect_failed = true;
-            }
-        }
-    }
-}
-
 /// Scans the I2C bus once and names what answers.
 ///
 /// Every device here is behind power gate 2, so run this after that rail is
@@ -569,30 +280,11 @@ pub(crate) fn scan_i2c(i2c: &mut I2c<'_, esp_hal::Blocking>) {
     }
 }
 
-/// Applies the start-up sequence with any console overrides in place.
-///
-/// Used both at boot and by the console `cinit` command, so re-running it
-/// from the console does exactly what the next start will do.
-fn codec_bring_up<I2C, E, D>(
-    dac: &mut Tlv320Dac3100<I2C>,
-    delay: &mut D,
-) -> Result<(), tlv320dac3100::Error<E>>
-where
-    I2C: embedded_hal::i2c::I2c<Error = E>,
-    D: embedded_hal::delay::DelayNs,
-{
-    let mut analog = [(0u8, 0u8, 0u8); 32];
-    let mut dac_table = [(0u8, 0u8, 0u8); 8];
-    let analog = codec_apply_overrides(tlv320dac3100::INIT_ANALOG, &mut analog);
-    let dac_regs = codec_apply_overrides(tlv320dac3100::INIT_DAC, &mut dac_table);
-    dac.apply(delay, analog, dac_regs)
-}
-
 /// How often the accelerometer is read.
 ///
 /// Short, because this loop also handles shutdown and codec requests, and
 /// those should not wait long.
-const ACCEL_POLL_MS: u64 = 200;
+pub(crate) const ACCEL_POLL_MS: u64 = 200;
 
 /// `CLICK_THS`, settable from the console without a reflash.
 ///
@@ -624,147 +316,3 @@ const SLAP_AXES: ClickAxes = ClickAxes {
 };
 /// `TIME_LIMIT`, in sample periods: 4 is 10 ms at the 400 Hz `init` sets.
 pub(crate) static SLAP_TIME_LIMIT: AtomicU8 = AtomicU8::new(4);
-
-/// How loud the box plays until an ear says otherwise.
-///
-/// The level of the step `VolumeModel` starts on, so the codec and the reducer
-/// agree on the starting volume. Otherwise the first ear press would step from
-/// a level that is not on the volume scale. See `teddiebox_core::db_for` for
-/// how the scale is set.
-const BOOT_VOLUME_DB: i8 = db_for(AudioOutput::Speaker, Volume(MAX_VOLUME / 2));
-
-/// The level the codec should be playing at, in whole dB, or [`NO_VOLUME`].
-///
-/// The codec is driven by the task that shares its I2C bus with the
-/// accelerometer, while the reducer runs in the media task, so the request
-/// passes through here, like `OUTPUT_REQUEST` and `SPEAKER_REQUEST`. It is in
-/// dB, the codec's unit; volume steps are the reducer's concern.
-pub(crate) static VOLUME_REQUEST: AtomicI8 = AtomicI8::new(NO_VOLUME);
-
-/// No level is waiting. Outside the codec's -63.5..=+24 dB range, so it can
-/// never collide with a real request.
-const NO_VOLUME: i8 = i8::MIN;
-
-/// Set once the codec is configured and would be heard if it were driven.
-///
-/// The start-up jingle waits for this. `init` waits 400 ms for the output
-/// drivers to ramp up, and a jingle started before then loses its start.
-pub(crate) static CODEC_READY: AtomicBool = AtomicBool::new(false);
-
-/// Asked for before the rails go down, answered when the codec is quiet.
-///
-/// The class-D amplifier stays powered during a session, and cutting its
-/// supply makes the speaker click. The codec can power down cleanly, but only
-/// over I2C, which `i2c_bus` owns, so this is a request rather than a call.
-static CODEC_SHUTDOWN: AtomicBool = AtomicBool::new(false);
-static CODEC_QUIET: AtomicBool = AtomicBool::new(false);
-
-/// Ask the I2C bus task to take the codec down and bring it back up.
-pub(crate) static CODEC_REINIT: AtomicBool = AtomicBool::new(false);
-
-/// Ask the I2C bus task to run the codec's power-down, and nothing else.
-pub(crate) static CODEC_POWER_DOWN: AtomicBool = AtomicBool::new(false);
-
-/// What is plugged into the headphone jack, as far as the box knows.
-///
-/// **The only place the firmware records this.** The detect poll in `i2c_bus`
-/// writes it, `hp 1` / `hp 0` override it, and the codec bring-up reads it.
-/// `Action::SetOutput` does not write it; it only drives `SPEAKER_REQUEST`, so
-/// there are never two copies that could disagree.
-pub(crate) static HEADPHONES_IN: AtomicBool = AtomicBool::new(false);
-
-/// Ask the I2C bus task to read and print the headset-detect registers. A
-/// request, because the codec sits on the bus that task owns.
-pub(crate) static HEADPHONE_REPORT: AtomicBool = AtomicBool::new(false);
-
-/// Full passes of the `i2c_bus` loop between headset-detect reads.
-///
-/// Each pass waits `ACCEL_POLL_MS`, so three passes is about 600 ms; plugging
-/// in takes effect after that plus the codec's 128 ms debounce. Counted in
-/// full passes, not iterations: the request handlers `continue`, which skips
-/// the wait.
-const HEADSET_DETECT_EVERY: u32 = 3;
-
-/// A pending speaker change: 0 nothing, 1 mute, 2 unmute, 3 resume.
-pub(crate) static SPEAKER_REQUEST: AtomicU8 = AtomicU8::new(0);
-pub(crate) const SPEAKER_MUTE: u8 = 1;
-pub(crate) const SPEAKER_UNMUTE: u8 = 2;
-/// Power the class-D amplifier if it is not already up, then unmute it.
-///
-/// Unlike `SPEAKER_UNMUTE`, which only clears the mute bit. A story started
-/// with headphones in never powered the amplifier (powering it clicks), so
-/// unplugging must power it first. Kept separate so the console `spk 1`
-/// command can still test unmuting on its own.
-pub(crate) const SPEAKER_RESUME: u8 = 3;
-
-/// A pending output power change: 0 nothing, 1 down, 2 up.
-///
-/// Only written through [`request_output`], which also wakes the task that
-/// acts on it.
-static OUTPUT_REQUEST: AtomicU8 = AtomicU8::new(0);
-pub(crate) const OUTPUT_DOWN: u8 = 1;
-pub(crate) const OUTPUT_UP: u8 = 2;
-
-/// Whether the codec's output is powered, as last set by this task.
-///
-/// Lets the media task wait for the output before playing a cue, and keeps
-/// a second power-up off a powered codec: rerunning the sequence clicks.
-pub(crate) static OUTPUT_IS_UP: AtomicBool = AtomicBool::new(false);
-
-/// Ends the `i2c_bus` task's nap early.
-///
-/// Without it, starting a story's output waited up to 132 ms (measured) for
-/// the nap to end.
-static CODEC_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
-
-/// Asks for the codec's output to be powered up or down, now.
-pub(crate) fn request_output(request: u8) {
-    OUTPUT_REQUEST.store(request, Ordering::Relaxed);
-    CODEC_WAKE.signal(());
-}
-
-/// Register overrides applied to the codec's start-up sequence.
-///
-/// The table and its rules live in `tlv320dac3100`, where they are tested;
-/// this is only the lock around it.
-static CODEC_OVERRIDES: CsMutex<RefCell<tlv320dac3100::Overrides>> =
-    CsMutex::new(RefCell::new(tlv320dac3100::Overrides::new()));
-
-pub(crate) fn codec_override_set(page: u8, register: u8, value: u8) -> bool {
-    critical_section::with(|cs| {
-        CODEC_OVERRIDES
-            .borrow_ref_mut(cs)
-            .set(page, register, value)
-    })
-}
-
-pub(crate) fn codec_overrides_clear() {
-    critical_section::with(|cs| CODEC_OVERRIDES.borrow_ref_mut(cs).clear());
-}
-
-/// Copies `table` into `out`, applying any override for each register.
-fn codec_apply_overrides<'a>(
-    table: &[(u8, u8, u8)],
-    out: &'a mut [(u8, u8, u8)],
-) -> &'a [(u8, u8, u8)] {
-    critical_section::with(|cs| CODEC_OVERRIDES.borrow_ref(cs).apply(table, out))
-}
-
-/// How long a reboot waits for the codec before going ahead regardless.
-///
-/// A click is better than a box that will not reboot, so `rb` must work even
-/// when the codec does not answer.
-const CODEC_SHUTDOWN_TIMEOUT_MS: u64 = 800;
-
-/// Asks the codec to go quiet, and waits until it has or the wait runs out.
-pub(crate) async fn quieten_codec() {
-    CODEC_SHUTDOWN.store(true, Ordering::Relaxed);
-    let deadline = Instant::now() + Duration::from_millis(CODEC_SHUTDOWN_TIMEOUT_MS);
-    while !CODEC_QUIET.load(Ordering::Relaxed) {
-        if Instant::now() > deadline {
-            esp_println::println!("teddiebox: codec did not go quiet in time");
-            return;
-        }
-        Timer::after(Duration::from_millis(5)).await;
-    }
-}

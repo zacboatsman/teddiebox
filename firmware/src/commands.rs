@@ -12,12 +12,12 @@ use teddiebox_core::Event;
 
 use crate::pins::BoardPins;
 use crate::{
-    audio, battery, go_dark, heap, i2c_bus, inputs, led, nfc, not_in_this_build, ota, reboot,
-    reboot_to_download, set_ears_skip, set_password, set_ssid, sleep_now, stack, FetchRequest,
-    ASKED, AUTO_SLEEP, CONTENT_DIRECTORY, CONTENT_FILE, FETCH_REQUEST, LANGUAGE, NET_DOWN, NET_GET,
-    NET_REQUEST, NET_SCAN, NET_STATUS, NET_TLS, NET_UP, PCM_FRAMES, REQUEST, REQUEST_CACHE,
-    REQUEST_CONTENT, REQUEST_CRC, REQUEST_PCM, REQUEST_TAF, REQUEST_TONE, REQUEST_WALK,
-    REQUEST_WAV, STAY_AWAKE,
+    audio, battery, codec, go_dark, heap, i2c_bus, inputs, led, nfc, not_in_this_build, ota,
+    reboot, reboot_to_download, set_ears_skip, set_password, set_ssid, sleep_now, stack,
+    FetchRequest, ASKED, AUTO_SLEEP, CONTENT_DIRECTORY, CONTENT_FILE, FETCH_REQUEST, LANGUAGE,
+    NET_DOWN, NET_GET, NET_REQUEST, NET_SCAN, NET_STATUS, NET_TLS, NET_UP, PCM_FRAMES, REQUEST,
+    REQUEST_CACHE, REQUEST_CONTENT, REQUEST_CRC, REQUEST_PCM, REQUEST_TAF, REQUEST_TONE,
+    REQUEST_WALK, REQUEST_WAV, STAY_AWAKE,
 };
 use teddiebox_board::{Gates, Rail};
 
@@ -29,7 +29,7 @@ pub(crate) async fn release(
 ) {
     match command {
         Some(Command::DownloadMode) => {
-            i2c_bus::quieten_codec().await;
+            codec::quieten_codec().await;
             reboot_to_download(board, gates)
         }
         Some(_) => not_in_this_build(),
@@ -47,28 +47,28 @@ pub(crate) async fn bench(
 ) {
     match command {
         Some(Command::DownloadMode) => {
-            i2c_bus::quieten_codec().await;
+            codec::quieten_codec().await;
             reboot_to_download(board, gates)
         }
         Some(Command::Reboot) => {
-            i2c_bus::quieten_codec().await;
+            codec::quieten_codec().await;
             reboot(board, gates)
         }
         Some(Command::EnterSetup) => {
             esp_println::println!("teddiebox: setup asked for — restarting into setup mode");
             crate::setup::request();
-            i2c_bus::quieten_codec().await;
+            codec::quieten_codec().await;
             reboot(board, gates)
         }
         Some(Command::Tone) => {
             // The output is off until something plays, so every audio
             // command must switch it on first.
-            i2c_bus::request_output(i2c_bus::OUTPUT_UP);
+            codec::request_output(codec::OUTPUT_UP);
             REQUEST.store(REQUEST_TONE, Ordering::Relaxed);
         }
         Some(Command::PlayWav) => {
             board.apply(gates.power(Rail::Storage, true));
-            i2c_bus::request_output(i2c_bus::OUTPUT_UP);
+            codec::request_output(codec::OUTPUT_UP);
             REQUEST.store(REQUEST_WAV, Ordering::Relaxed);
         }
         Some(Command::Nfc) => {
@@ -88,7 +88,7 @@ pub(crate) async fn bench(
             register,
             value,
         }) => {
-            if i2c_bus::codec_override_set(page, register, value) {
+            if codec::codec_override_set(page, register, value) {
                 esp_println::println!(
                     "teddiebox: codec page {page} register {register:#04x} -> {value:#04x} on next cinit"
                 );
@@ -97,34 +97,34 @@ pub(crate) async fn bench(
             }
         }
         Some(Command::CodecClear) => {
-            i2c_bus::codec_overrides_clear();
+            codec::codec_overrides_clear();
             esp_println::println!("teddiebox: codec overrides cleared");
         }
         Some(Command::CodecInit) => {
-            i2c_bus::CODEC_REINIT.store(true, Ordering::Relaxed);
+            codec::CODEC_REINIT.store(true, Ordering::Relaxed);
         }
         Some(Command::CodecDown) => {
-            i2c_bus::CODEC_POWER_DOWN.store(true, Ordering::Relaxed);
+            codec::CODEC_POWER_DOWN.store(true, Ordering::Relaxed);
         }
         Some(Command::Output(on)) => {
-            i2c_bus::request_output(if on {
-                i2c_bus::OUTPUT_UP
+            codec::request_output(if on {
+                codec::OUTPUT_UP
             } else {
-                i2c_bus::OUTPUT_DOWN
+                codec::OUTPUT_DOWN
             });
         }
         Some(Command::Speaker(on)) => {
-            i2c_bus::SPEAKER_REQUEST.store(
+            codec::SPEAKER_REQUEST.store(
                 if on {
-                    i2c_bus::SPEAKER_UNMUTE
+                    codec::SPEAKER_UNMUTE
                 } else {
-                    i2c_bus::SPEAKER_MUTE
+                    codec::SPEAKER_MUTE
                 },
                 Ordering::Relaxed,
             );
         }
         Some(Command::HeadphoneStatus) => {
-            i2c_bus::HEADPHONE_REPORT.store(true, Ordering::Relaxed);
+            codec::HEADPHONE_REPORT.store(true, Ordering::Relaxed);
         }
         // Sets both the static the codec bring-up reads and the event
         // for the reducer, which switches the output and its volume
@@ -245,19 +245,19 @@ pub(crate) async fn bench(
         }
         Some(Command::PlayTaf) => {
             board.apply(gates.power(Rail::Storage, true));
-            i2c_bus::request_output(i2c_bus::OUTPUT_UP);
+            codec::request_output(codec::OUTPUT_UP);
             REQUEST.store(REQUEST_TAF, Ordering::Relaxed);
         }
         Some(Command::PlaySound { file }) => {
             board.apply(gates.power(Rail::Storage, true));
-            i2c_bus::request_output(i2c_bus::OUTPUT_UP);
+            codec::request_output(codec::OUTPUT_UP);
             CONTENT_DIRECTORY.store(LANGUAGE.content_directory(), Ordering::Relaxed);
             CONTENT_FILE.store(file, Ordering::Relaxed);
             REQUEST.store(REQUEST_CONTENT, Ordering::Relaxed);
         }
         Some(Command::PlayContent { directory, file }) => {
             board.apply(gates.power(Rail::Storage, true));
-            i2c_bus::request_output(i2c_bus::OUTPUT_UP);
+            codec::request_output(codec::OUTPUT_UP);
             CONTENT_DIRECTORY.store(directory, Ordering::Relaxed);
             CONTENT_FILE.store(file, Ordering::Relaxed);
             REQUEST.store(REQUEST_CONTENT, Ordering::Relaxed);
@@ -295,7 +295,7 @@ pub(crate) async fn bench(
 /// Sets both the static the codec bring-up reads and the event for the
 /// reducer, which switches the output and its volume scale together.
 fn force_headphones(on: bool) {
-    i2c_bus::HEADPHONES_IN.store(on, Ordering::Relaxed);
+    codec::HEADPHONES_IN.store(on, Ordering::Relaxed);
     esp_println::println!(
         "teddiebox: headphones forced {}",
         if on { "in" } else { "out" }
