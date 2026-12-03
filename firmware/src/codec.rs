@@ -421,7 +421,7 @@ pub(crate) static HEADPHONE_REPORT: AtomicBool = AtomicBool::new(false);
 
 /// Full passes of the `i2c_bus` loop between headset-detect reads.
 ///
-/// Each pass waits [`crate::i2c_bus::ACCEL_POLL_MS`], so three passes is about
+/// Each pass waits [`crate::i2c_bus::PASS_MS`], so three passes is about
 /// 600 ms; plugging in takes effect after that plus the codec's 128 ms
 /// debounce. Counted in full passes, not iterations: a served request skips
 /// the wait.

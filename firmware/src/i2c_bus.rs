@@ -6,15 +6,15 @@
 use core::cell::RefCell;
 use core::sync::atomic::Ordering;
 
-use embassy_futures::select::select;
+use embassy_futures::select::{select3, Either3};
 use embassy_time::{Duration, Timer};
 use embedded_hal_bus::i2c::RefCellDevice;
-use esp_hal::gpio::Output;
+use esp_hal::gpio::{Input, Output};
 use esp_hal::i2c::master::I2c;
 use teddiebox_core::i2c as bus;
 
 use crate::codec::{self, Codec, Served};
-use crate::motion::Motion;
+use crate::motion::{self, Motion};
 use crate::{park_task, PARKED};
 
 /// The bus every codec and accelerometer call runs over.
@@ -27,12 +27,16 @@ pub(crate) type Device<'a> = RefCellDevice<'a, Bus>;
 /// Brings up the codec and the accelerometer, then serves both: the codec's
 /// requests from other tasks, and the accelerometer's slaps.
 #[embassy_executor::task]
-pub(crate) async fn i2c_bus(i2c: I2c<'static, esp_hal::Blocking>, mut reset: Output<'static>) {
+pub(crate) async fn i2c_bus(
+    i2c: I2c<'static, esp_hal::Blocking>,
+    mut reset: Output<'static>,
+    accel_irq: Input<'static>,
+) {
     let bus = RefCell::new(i2c);
     let mut codec = Codec::bring_up(&bus, &mut reset).await;
     // Without an accelerometer there are no slaps, but the codec is still
     // served.
-    let mut motion = Motion::start(&bus);
+    let mut motion = Motion::start(&bus, accel_irq);
 
     loop {
         // Nothing to do for the rest of this power-on: see `PARKED`.
@@ -48,15 +52,19 @@ pub(crate) async fn i2c_bus(i2c: I2c<'static, esp_hal::Blocking>, mut reset: Out
         }
 
         if let Some(motion) = &mut motion {
-            motion.poll();
+            motion.rearm();
         }
         codec.pass();
 
-        select(
-            Timer::after(Duration::from_millis(ACCEL_POLL_MS)),
+        let clicked = select3(
+            Timer::after(Duration::from_millis(PASS_MS)),
             codec::requested(),
+            motion::clicked(&mut motion),
         )
         .await;
+        if let (Either3::Third(()), Some(motion)) = (clicked, &mut motion) {
+            motion.slap().await;
+        }
     }
 }
 
@@ -85,8 +93,9 @@ pub(crate) fn scan_i2c(i2c: &mut I2c<'_, esp_hal::Blocking>) {
     }
 }
 
-/// How often the accelerometer is read.
+/// How long a pass of the loop waits for a click or a codec request before
+/// it runs again anyway.
 ///
-/// Short, because this loop also handles shutdown and codec requests, and
-/// those should not wait long.
-pub(crate) const ACCEL_POLL_MS: u64 = 200;
+/// Short, because the pass also re-arms the click detector after a console
+/// change and polls the headset.
+pub(crate) const PASS_MS: u64 = 200;

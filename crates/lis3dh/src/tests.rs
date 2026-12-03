@@ -36,12 +36,19 @@ fn a_foreign_device_id_is_not_a_lis3dh() {
     dev.release().done();
 }
 
+/// Stock firmware's set-up, less the click registers, which `enable_click`
+/// writes: 400 Hz on all axes, the click interrupt on INT1,
+/// ±8 g with block update and high resolution, the FIFO on with INT1
+/// latched, and the FIFO in stream mode.
 #[test]
-fn initialisation_writes_the_rate_and_the_axis_enables() {
+fn initialisation_configures_the_part_as_stock_does() {
     // Given: a bus that expects exactly these writes
     let expected = [
         Transaction::write(ADDR, vec![0x20, 0x77]),
-        Transaction::write(ADDR, vec![0x23, 0x20]),
+        Transaction::write(ADDR, vec![0x22, 0x80]),
+        Transaction::write(ADDR, vec![0x23, 0xA8]),
+        Transaction::write(ADDR, vec![0x24, 0x48]),
+        Transaction::write(ADDR, vec![0x2E, 0x80]),
     ];
     let mut dev = Lis3dh::new(I2cMock::new(&expected), ADDR);
 
@@ -181,13 +188,12 @@ fn an_interrupt_with_no_axis_is_discarded() {
 /// double click), written last so a bus error earlier cannot leave the axes
 /// enabled with CLICK_THS at its power-on value of 0.
 #[test]
-fn enabling_click_writes_the_filter_the_axes_the_threshold_and_the_limit() {
+fn enabling_click_writes_the_threshold_the_limit_the_latency_and_the_axes() {
     // Given: a bus that expects exactly these transactions
     let expected = [
-        Transaction::write(ADDR, vec![0x21, 0x04]),
-        Transaction::write_read(ADDR, vec![0x26], vec![0x00]),
         Transaction::write(ADDR, vec![0x3A, 0xAD]),
         Transaction::write(ADDR, vec![0x3B, 0x03]),
+        Transaction::write(ADDR, vec![0x3C, 0x20]),
         Transaction::write(ADDR, vec![0x38, 0x15]),
     ];
     let mut dev = Lis3dh::new(I2cMock::new(&expected), ADDR);
@@ -197,6 +203,7 @@ fn enabling_click_writes_the_filter_the_axes_the_threshold_and_the_limit() {
         axes: ClickAxes::ALL,
         threshold: 45,
         time_limit: 3,
+        latency: 0x20,
     });
 
     // Then
@@ -208,10 +215,9 @@ fn enabling_click_writes_the_filter_the_axes_the_threshold_and_the_limit() {
 fn a_single_axis_enables_only_that_axis() {
     // Given: a bus that expects exactly these transactions
     let expected = [
-        Transaction::write(ADDR, vec![0x21, 0x04]),
-        Transaction::write_read(ADDR, vec![0x26], vec![0x00]),
         Transaction::write(ADDR, vec![0x3A, 0x81]),
         Transaction::write(ADDR, vec![0x3B, 0x00]),
+        Transaction::write(ADDR, vec![0x3C, 0x00]),
         Transaction::write(ADDR, vec![0x38, 0x04]),
     ];
     let mut dev = Lis3dh::new(I2cMock::new(&expected), ADDR);
@@ -225,6 +231,7 @@ fn a_single_axis_enables_only_that_axis() {
         },
         threshold: 1,
         time_limit: 0,
+        latency: 0,
     });
 
     // Then
@@ -239,10 +246,9 @@ fn a_single_axis_enables_only_that_axis() {
 fn an_oversized_threshold_clamps_to_the_least_sensitive_setting() {
     // Given: a bus that expects exactly these transactions
     let expected = [
-        Transaction::write(ADDR, vec![0x21, 0x04]),
-        Transaction::write_read(ADDR, vec![0x26], vec![0x00]),
         Transaction::write(ADDR, vec![0x3A, 0xFF]),
         Transaction::write(ADDR, vec![0x3B, 0x00]),
+        Transaction::write(ADDR, vec![0x3C, 0x00]),
         Transaction::write(ADDR, vec![0x38, 0x15]),
     ];
     let mut dev = Lis3dh::new(I2cMock::new(&expected), ADDR);
@@ -252,6 +258,7 @@ fn an_oversized_threshold_clamps_to_the_least_sensitive_setting() {
         axes: ClickAxes::ALL,
         threshold: 200,
         time_limit: 0,
+        latency: 0,
     });
 
     // Then
@@ -283,4 +290,53 @@ fn clamped_threshold_ceilings_at_127() {
 
     // Then
     assert_eq!(applied, 127);
+}
+
+/// `FIFO_SRC` (0x2F) reports how many samples wait; the samples follow in one
+/// burst from `OUT_X_L` with auto-increment. High-resolution samples are
+/// left-justified, so shifting right by two gives milligees at ±8 g, as stock
+/// firmware reads them.
+#[test]
+fn the_fifo_is_read_in_one_burst_as_milligees() {
+    // Given: two samples waiting
+    let expected = [
+        Transaction::write_read(ADDR, vec![0x2F], vec![0x02]),
+        Transaction::write_read(
+            ADDR,
+            vec![0xA8],
+            vec![
+                0x10, 0x00, 0xF0, 0xFF, 0x00, 0x10, 0x00, 0xF0, 0x40, 0x00, 0x00, 0x00,
+            ],
+        ),
+    ];
+    let mut dev = Lis3dh::new(I2cMock::new(&expected), ADDR);
+    let mut samples = [[0i16; 3]; FIFO_DEPTH];
+
+    // When
+    let n = dev.fifo_mg(&mut samples).unwrap();
+
+    // Then
+    assert_eq!(n, 2);
+    assert_eq!(&samples[..2], &[[4, -4, 1024], [-1024, 16, 0]]);
+    dev.release().done();
+}
+
+/// With the overrun flag set the FIFO is full: all 32 samples.
+#[test]
+fn an_overrun_fifo_holds_all_thirty_two_samples() {
+    // Given
+    let expected = [
+        Transaction::write_read(ADDR, vec![0x2F], vec![0x5F]),
+        Transaction::write_read(ADDR, vec![0xA8], vec![0; 192]),
+    ];
+    let mut dev = Lis3dh::new(I2cMock::new(&expected), ADDR);
+    let mut samples = [[1i16; 3]; FIFO_DEPTH];
+
+    // When
+    let n = dev.fifo_mg(&mut samples).unwrap();
+
+    // Then
+    assert_eq!(n, 32);
+    assert_eq!(samples, [[0; 3]; FIFO_DEPTH]);
+    dev.release().done();
 }

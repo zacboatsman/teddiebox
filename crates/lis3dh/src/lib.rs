@@ -12,6 +12,9 @@
 
 pub mod regs;
 
+/// Samples the FIFO holds when full.
+pub const FIFO_DEPTH: usize = 32;
+
 use embedded_hal::i2c::I2c;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,17 +58,55 @@ where
         Ok(self.who_am_i()? == regs::DEVICE_ID)
     }
 
-    /// Starts the device at 400 Hz and +/-8 g, with all three axes enabled.
+    /// Starts the device as stock firmware does: 400 Hz on all three axes,
+    /// the click interrupt on INT1, +/-8 g in high resolution, and the FIFO
+    /// keeping the latest samples. The click registers are
+    /// [`enable_click`](Self::enable_click)'s.
     pub fn init(&mut self) -> Result<(), Error<E>> {
+        for write in [
+            [regs::CTRL_REG1, regs::CTRL_REG1_400HZ_XYZ],
+            [regs::CTRL_REG3, regs::CTRL_REG3_I1_CLICK],
+            // Full scale before any reads or thresholds: at the default
+            // +/-2 g a slap clips and looks like normal handling.
+            [regs::CTRL_REG4, regs::CTRL_REG4_BDU_8G_HR],
+            [regs::CTRL_REG5, regs::CTRL_REG5_FIFO_LIR_INT1],
+            [regs::FIFO_CTRL, regs::FIFO_CTRL_STREAM],
+        ] {
+            self.i2c.write(self.address, &write).map_err(Error::Bus)?;
+        }
+        Ok(())
+    }
+
+    /// Reads the samples waiting in the FIFO into `out`, oldest first, in
+    /// milligees, and returns how many there were.
+    ///
+    /// High-resolution samples are left-justified sixteen-bit values; at
+    /// +/-8 g, shifting right by two gives milligees, as stock firmware reads
+    /// them.
+    pub fn fifo_mg(&mut self, out: &mut [[i16; 3]; FIFO_DEPTH]) -> Result<usize, Error<E>> {
+        let mut status = [0u8; 1];
         self.i2c
-            .write(self.address, &[regs::CTRL_REG1, regs::CTRL_REG1_400HZ_XYZ])
+            .write_read(self.address, &[regs::FIFO_SRC], &mut status)
             .map_err(Error::Bus)?;
-        // Set full scale before any reads or thresholds: at the default
-        // +/-2 g a slap clips and looks like normal handling. See
-        // `CTRL_REG4_FS_8G`.
+        let waiting = if status[0] & regs::FIFO_SRC_OVRN != 0 {
+            FIFO_DEPTH
+        } else {
+            usize::from(status[0] & regs::FIFO_SRC_FSS)
+        };
+        if waiting == 0 {
+            return Ok(0);
+        }
+        let mut raw = [0u8; FIFO_DEPTH * 6];
+        let raw = &mut raw[..waiting * 6];
         self.i2c
-            .write(self.address, &[regs::CTRL_REG4, regs::CTRL_REG4_FS_8G])
-            .map_err(Error::Bus)
+            .write_read(self.address, &[regs::OUT_X_L | regs::AUTO_INCREMENT], raw)
+            .map_err(Error::Bus)?;
+        for (sample, bytes) in out.iter_mut().zip(raw.chunks_exact(6)) {
+            *sample = core::array::from_fn(|axis| {
+                i16::from_le_bytes([bytes[axis * 2], bytes[axis * 2 + 1]]) >> 2
+            });
+        }
+        Ok(waiting)
     }
 
     /// Reads X, Y and Z as raw signed counts.
@@ -188,6 +229,9 @@ pub struct ClickConfig {
     /// `init` sets. **The unit is not stated in DocID17530 Rev 2**; ST's
     /// AN3308 gives it as 1/ODR. Not verified on the hardware.
     pub time_limit: u8,
+    /// `TIME_LATENCY`, in sample periods: how long after a click the part
+    /// waits before it detects another.
+    pub latency: u8,
 }
 
 /// The threshold [`enable_click`](Lis3dh::enable_click) actually applies for
@@ -219,28 +263,14 @@ where
     /// the box would skip chapters at random. Do not reorder these writes to
     /// match the register map.
     ///
-    /// `REFERENCE` (0x26) is read and discarded after `CTRL_REG2`, before the
-    /// axes are enabled. See the comment on that read.
+    /// No high-pass filter, as on stock: upright, gravity is on X, and slaps
+    /// are detected on Y and Z.
     pub fn enable_click(&mut self, cfg: ClickConfig) -> Result<(), Error<E>> {
         let ths = regs::CLICK_THS_LIR | clamped_threshold(cfg.threshold);
-
-        self.i2c
-            .write(self.address, &[regs::CTRL_REG2, regs::CTRL_REG2_HPCLICK])
-            .map_err(Error::Bus)?;
-
-        // CTRL_REG2 selects HPM[1:0] = 00, "Normal mode, reset by reading
-        // REFERENCE" (Table 34). Until REFERENCE is read, the filter output
-        // still contains gravity's 1 g on Z as a step, which alone can cross
-        // CLICK_THS and latch a false click. The value is discarded; the
-        // read itself resets the filter. Not dead code.
-        let mut reference = [0u8; 1];
-        self.i2c
-            .write_read(self.address, &[regs::REFERENCE], &mut reference)
-            .map_err(Error::Bus)?;
-
         for write in [
             [regs::CLICK_THS, ths],
             [regs::TIME_LIMIT, cfg.time_limit.min(regs::TIME_LIMIT_MAX)],
+            [regs::TIME_LATENCY, cfg.latency],
             [regs::CLICK_CFG, cfg.axes.bits()],
         ] {
             self.i2c.write(self.address, &write).map_err(Error::Bus)?;

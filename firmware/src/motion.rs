@@ -4,21 +4,26 @@
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU8, Ordering};
 
+use embassy_time::{Duration, Instant, Timer};
 use embedded_hal_bus::i2c::RefCellDevice;
-use lis3dh::{clamped_threshold, regs as lis, ClickAxes, ClickAxis, ClickConfig, Lis3dh};
+use esp_hal::gpio::Input;
+use lis3dh::{clamped_threshold, regs as lis, ClickAxes, ClickConfig, Lis3dh, FIFO_DEPTH};
 use teddiebox_board as board;
 use teddiebox_core::Event;
 
 use crate::i2c_bus::{Bus, Device};
 use crate::inputs;
 
-/// The accelerometer, with its click detector and the window that keeps a
-/// slap's rebound from counting as a second slap.
+/// The accelerometer, with its click detector, the line it raises on a
+/// click, and the window that keeps a slap's rebound from counting as a
+/// second slap.
 pub(crate) struct Motion<'a> {
     accel: Lis3dh<Device<'a>>,
+    /// INT1, high from a click until `CLICK_SRC` is read.
+    irq: Input<'static>,
     slap: SlapArm,
-    /// Polls left in the window; see [`SLAP_REFRACTORY_POLLS`].
-    refractory: u8,
+    /// When the last slap was sent; see [`SLAP_REFRACTORY`].
+    last_slap: Option<Instant>,
 }
 
 impl<'a> Motion<'a> {
@@ -27,7 +32,7 @@ impl<'a> Motion<'a> {
     /// Both addresses are tried, because 0x18 is shared with the audio codec,
     /// which also answers there. `None` if no accelerometer answered or it
     /// would not start.
-    pub(crate) fn start(bus: &'a RefCell<Bus>) -> Option<Self> {
+    pub(crate) fn start(bus: &'a RefCell<Bus>, irq: Input<'static>) -> Option<Self> {
         let Some(address) = [lis::ADDRESS_SA0_LOW, lis::ADDRESS_SA0_HIGH]
             .into_iter()
             .find(|&candidate| {
@@ -52,17 +57,76 @@ impl<'a> Motion<'a> {
         slap.arm_initial(&mut accel);
         Some(Self {
             accel,
+            irq,
             slap,
-            refractory: 0,
+            last_slap: None,
         })
     }
 
-    /// One pass: takes a pending click, sends it on as a slap, and re-arms
-    /// the detector if the console changed its settings.
-    pub(crate) fn poll(&mut self) {
-        handle_click(&mut self.accel, self.slap.confirmed, &mut self.refractory);
-        self.refractory = self.refractory.saturating_sub(1);
+    /// Re-arms the detector if the console changed its settings.
+    pub(crate) fn rearm(&mut self) {
         self.slap.rearm(&mut self.accel);
+    }
+
+    /// Waits for a click.
+    ///
+    /// On the line's level, not an edge: the click stays latched until read,
+    /// so one that came while the task was busy is not lost.
+    pub(crate) async fn clicked(&mut self) {
+        self.irq.wait_for_high().await;
+    }
+
+    /// Decides which side the click came from and sends it on as a slap.
+    ///
+    /// As stock firmware does: the FIFO is read 40 ms after the click, so it
+    /// holds the impact and what followed, then the click is cleared. Stock
+    /// counts the 40 ms from the interrupt; this counts from when the task
+    /// saw it, so a click seen late may have left the FIFO, and then no side
+    /// is found.
+    pub(crate) async fn slap(&mut self) {
+        Timer::after(SLAP_SETTLE).await;
+        let mut samples = [[0i16; 3]; FIFO_DEPTH];
+        let read = self.accel.fifo_mg(&mut samples);
+        let click = self.accel.take_click();
+        let (n, click) = match (read, click) {
+            (Ok(n), Ok(Some(click))) => (n, click),
+            (Ok(_), Ok(None)) => return,
+            _ => {
+                esp_println::println!("teddiebox: LIS3DH click read failed");
+                return;
+            }
+        };
+        let side = board::slap_side(&samples[..n]);
+        // Always printed: clicks are rare, and this is what calibrating reads.
+        esp_println::println!(
+            "teddiebox: click raw {:#04x}, {n} samples, side {side:?}, threshold {}",
+            click.raw,
+            self.slap
+                .confirmed
+                .map_or(-1, |t| i16::from(clamped_threshold(t)))
+        );
+        let Some(side) = side else {
+            return;
+        };
+        if self
+            .last_slap
+            .is_some_and(|at| at.elapsed() < SLAP_REFRACTORY)
+        {
+            esp_println::println!("teddiebox: slap ignored, within refractory");
+            return;
+        }
+        self.last_slap = Some(Instant::now());
+        if inputs::INPUT_EVENTS.try_send(Event::Slap(side)).is_err() {
+            esp_println::println!("teddiebox: input queue full, slap dropped");
+        }
+    }
+}
+
+/// Waits for a click, or for ever without an accelerometer.
+pub(crate) async fn clicked(motion: &mut Option<Motion<'_>>) {
+    match motion {
+        Some(motion) => motion.clicked().await,
+        None => core::future::pending().await,
     }
 }
 
@@ -95,10 +159,10 @@ impl SlapArm {
 
     fn config(&self) -> ClickConfig {
         ClickConfig {
-            // Y only; see `SLAP_AXES` and `board::side_for_click`.
             axes: SLAP_AXES,
             threshold: self.threshold,
             time_limit: self.limit,
+            latency: SLAP_LATENCY,
         }
     }
 
@@ -164,76 +228,12 @@ impl SlapArm {
     }
 }
 
-/// Reads one pending click from the accelerometer, if any, and turns a click
-/// on the mapped side into a slap event.
-///
-/// Always printed: clicks are rare, and this is used to calibrate.
-fn handle_click(
-    accel: &mut Lis3dh<Device<'_>>,
-    confirmed_threshold: Option<u8>,
-    slap_refractory: &mut u8,
-) {
-    match accel.take_click() {
-        Ok(Some(click)) => {
-            // `raw` is included because the datasheet is unclear about
-            // CLICK_SRC's bits. With more than one axis bit set,
-            // `take_click` picks X, then Y, then Z, so MULTI-AXIS is
-            // printed to show that others were dropped.
-            let axes_set = (click.raw & 0b111).count_ones();
-            // Prints `confirmed_threshold`, the value the chip is using,
-            // not the console's last-asked value, which may have failed
-            // to apply.
-            match confirmed_threshold {
-                Some(threshold) => esp_println::println!(
-                    "teddiebox: click {:?} {} raw {:#04x} threshold {}{}",
-                    click.axis,
-                    if click.negative { "-" } else { "+" },
-                    click.raw,
-                    clamped_threshold(threshold),
-                    if axes_set > 1 { " MULTI-AXIS" } else { "" }
-                ),
-                None => esp_println::println!(
-                    "teddiebox: click {:?} {} raw {:#04x} threshold unconfirmed{}",
-                    click.axis,
-                    if click.negative { "-" } else { "+" },
-                    click.raw,
-                    if axes_set > 1 { " MULTI-AXIS" } else { "" }
-                ),
-            }
-            let axis = match click.axis {
-                ClickAxis::X => board::Axis::X,
-                ClickAxis::Y => board::Axis::Y,
-                ClickAxis::Z => board::Axis::Z,
-            };
-            if let Some(side) = board::side_for_click(axis, click.negative) {
-                if *slap_refractory > 0 {
-                    // Printed, because during calibration the rebounds
-                    // show whether the window and threshold are right.
-                    esp_println::println!("teddiebox: slap ignored, within refractory");
-                } else {
-                    *slap_refractory = SLAP_REFRACTORY_POLLS;
-                    if inputs::INPUT_EVENTS.try_send(Event::Slap(side)).is_err() {
-                        esp_println::println!("teddiebox: input queue full, slap dropped");
-                    }
-                }
-            }
-        }
-        Ok(None) => {}
-        Err(_) => esp_println::println!("teddiebox: LIS3DH click read failed"),
-    }
-}
-
 /// `CLICK_THS`, settable from the console without a reflash.
 ///
-/// One step is 62 mg at the +/-8 g range `init` selects, so 40 is about
-/// 2.5 g. At 40, eight slaps (four on each side) were all caught with the
-/// right direction, but about one knock from handling per session also counts
-/// as a slap. At 48, handling was ignored, but one slap was missed and another
-/// read as the wrong side. 40 was chosen so the gesture works reliably.
-pub(crate) static SLAP_THRESHOLD: AtomicU8 = AtomicU8::new(40);
-/// How many polls to ignore clicks for after a slap, at
-/// [`crate::i2c_bus::ACCEL_POLL_MS`] each:
-/// two is 400 ms.
+/// Stock firmware's threshold: 100 steps of 62 mg at the +/-8 g range
+/// `init` selects, 6.25 g. Handling the box stays below it.
+pub(crate) static SLAP_THRESHOLD: AtomicU8 = AtomicU8::new(100);
+/// How long after a slap another click is not a slap.
 ///
 /// One slap is not one click. The box rocks back after the hit, and the
 /// rebound also crosses the threshold with the OPPOSITE sign, so it reads as
@@ -242,15 +242,21 @@ pub(crate) static SLAP_THRESHOLD: AtomicU8 = AtomicU8::new(40);
 ///
 /// The click is still read and cleared during the window; only the action is
 /// skipped. Leaving it unread would keep a stale click for the next slap.
-const SLAP_REFRACTORY_POLLS: u8 = 2;
+const SLAP_REFRACTORY: Duration = Duration::from_millis(400);
 
-/// Which axes the click detection watches: Y only. Upright, gravity is on X,
-/// so X is vertical and a side slap does not show on it; leaving X off also
-/// stops setting the box down from counting as a slap.
+/// How long after a click the FIFO is read: stock's 40 ms.
+const SLAP_SETTLE: Duration = Duration::from_millis(40);
+
+/// Which axes the click detection watches: Y and Z, as on stock. Upright,
+/// gravity is on X, so X is vertical and a side slap does not show on it;
+/// leaving X off also stops setting the box down from counting as a slap.
 const SLAP_AXES: ClickAxes = ClickAxes {
     x: false,
     y: true,
-    z: false,
+    z: true,
 };
-/// `TIME_LIMIT`, in sample periods: 4 is 10 ms at the 400 Hz `init` sets.
-pub(crate) static SLAP_TIME_LIMIT: AtomicU8 = AtomicU8::new(4);
+/// `TIME_LIMIT`, in sample periods, settable from the console: stock's 80,
+/// 200 ms at the 400 Hz `init` sets.
+pub(crate) static SLAP_TIME_LIMIT: AtomicU8 = AtomicU8::new(80);
+/// `TIME_LATENCY`, in sample periods: stock's 255, about 640 ms.
+const SLAP_LATENCY: u8 = 255;
