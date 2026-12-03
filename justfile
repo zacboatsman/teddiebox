@@ -144,6 +144,13 @@ firmware-release: vendor
     cd firmware && TEDDIEBOX_RELEASE=1 cargo build --release
     ./scripts/check-budget.sh
 
+# Clean builds, one after the other in one temporary worktree: only those
+# compare. Takes as long as two clean firmware builds.
+
+# the release image's budget at two revisions: `just budget-diff main HEAD`
+budget-diff base head:
+    ./scripts/budget-diff.sh {{base}} {{head}}
+
 # firmware/Cargo.toml replaces three crates with patched copies of the
 # published ones (`mbedtls-rs-sys`, `mbedtls-rs` and `smoltcp`), and cargo
 # cannot parse the manifest until those copies exist. Every recipe that

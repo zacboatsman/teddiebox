@@ -104,6 +104,8 @@ recipe is a gate in CI.
 - CI minutes are limited. Prefer `just check` locally to pushing to see CI.
   A run that fails within seconds without starting a job is a billing refusal,
   not a code failure.
+- A change to the firmware quotes `just budget-diff main HEAD` in its pull
+  request.
 - Gates that build firmware also check the stack and OTA-slot budgets. Flash
   with `just flash`. `just check` leaves a release image behind, and
   `scripts/flash.sh` alone flashes whatever is there.

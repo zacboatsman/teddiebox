@@ -18,7 +18,8 @@ set -euo pipefail
 
 ELF="${1:-firmware/target/xtensa-esp32s3-none-elf/release/teddiebox-firmware}"
 TABLE="${TABLE:-partitions.csv}"
-RESOLUTIONS="${RESOLUTIONS:-scripts/stack-depth.toml}"
+# Empty for a revision from before the bound (scripts/budget-diff.sh).
+RESOLUTIONS="${RESOLUTIONS-scripts/stack-depth.toml}"
 # Written beside the image by scripts/rustc-remarks.sh.
 REMARKS="$(dirname "$ELF")/remarks"
 : "${TEDDIEBOX_ROM_ELF:?the dev shell names the chip ROM as an ELF}"
@@ -34,7 +35,9 @@ symbol() {
 }
 
 region=$(($(symbol _stack_start_cpu0) - $(symbol _stack_end_cpu0)))
-if depth="$(python3 "$(dirname "${BASH_SOURCE[0]}")/stack-depth.py" --remarks "$REMARKS" \
+if [ -z "$RESOLUTIONS" ]; then
+    echo "budget: stack region $region bytes, no bound computed"
+elif depth="$(python3 "$(dirname "${BASH_SOURCE[0]}")/stack-depth.py" --remarks "$REMARKS" \
     "$ELF" "$TEDDIEBOX_ROM_ELF" "$RESOLUTIONS" "$TEDDIEBOX_OPUS_STACK")"; then
     bound="$(sed -n 's/^stack: at most \([0-9]*\) bytes.*/\1/p' <<< "$depth")"
     echo "budget: stack region $region bytes, bound $bound bytes"
