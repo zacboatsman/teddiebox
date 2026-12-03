@@ -32,6 +32,10 @@ pub fn decide(cached: &Cached) -> Decision {
     let (Some(sidecar), Some(on_card)) = (&cached.sidecar, cached.length_on_card) else {
         return Decision::Fetch;
     };
+    // The server has a newer story: start it again from the beginning.
+    if sidecar.stale {
+        return Decision::Fetch;
+    }
 
     match on_card.cmp(&sidecar.length) {
         core::cmp::Ordering::Equal => Decision::Play,
@@ -158,6 +162,28 @@ pub fn revalidate(sidecar: &Sidecar, server_length: Option<u32>) -> Freshness {
 mod tests {
     use super::*;
     use teddiebox_cloud::ETag;
+
+    /// teddyCloud's freshness check marked it: fetched again from the start,
+    /// although it is whole.
+    #[test]
+    fn a_stale_story_is_fetched_from_the_start() {
+        // Given
+        let cached = Cached {
+            sidecar: Some(Sidecar {
+                length: 1_000,
+                etag: None,
+                order: None,
+                stale: true,
+            }),
+            length_on_card: Some(1_000),
+        };
+
+        // When
+        let decision = decide(&cached);
+
+        // Then
+        assert_eq!(decision, Decision::Fetch);
+    }
 
     /// A download that stops early still leaves a file on the card; only a
     /// file that reached the server's length is whole.
@@ -367,6 +393,7 @@ mod tests {
             length,
             etag: ETag::try_from("\"v1\"").ok(),
             order: None,
+            stale: false,
         }
     }
 
@@ -502,6 +529,7 @@ mod tests {
             length: 4096,
             etag: None,
             order: None,
+            stale: false,
         };
         let cached = Cached {
             sidecar: Some(sidecar),

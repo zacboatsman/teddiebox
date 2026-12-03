@@ -305,6 +305,7 @@ impl Transfer {
                         length,
                         etag: self.head.etag.clone(),
                         order: None,
+                        stale: false,
                     }),
                     Placement::Continue | Placement::Refuse => None,
                 };
@@ -606,6 +607,7 @@ mod tests {
                     length: 4_000,
                     etag: etag(),
                     order: None,
+                    stale: false,
                 }),
             }
         );

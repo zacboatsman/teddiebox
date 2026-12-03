@@ -198,6 +198,7 @@ mod tests {
             length,
             etag: None,
             order: None,
+            stale: false,
         }
     }
 
@@ -263,6 +264,7 @@ mod tests {
             length: 4_096,
             etag: Some(ETag::try_from("\"v1\"").unwrap()),
             order: None,
+            stale: false,
         };
 
         // When
