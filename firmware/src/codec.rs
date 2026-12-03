@@ -15,7 +15,7 @@ use embedded_hal_bus::i2c::RefCellDevice;
 use esp_hal::delay::Delay;
 use esp_hal::gpio::{Level, Output};
 use teddiebox_board as board;
-use teddiebox_core::{db_for, Event, Output as AudioOutput, Volume, MAX_VOLUME};
+use teddiebox_core::{db_for, Event, Output as AudioOutput, START_VOLUME};
 use tlv320dac3100::Tlv320Dac3100;
 
 use crate::i2c_bus::{Bus, Device};
@@ -373,7 +373,7 @@ where
 /// agree on the starting volume. Otherwise the first ear press would step from
 /// a level that is not on the volume scale. See `teddiebox_core::db_for` for
 /// how the scale is set.
-const BOOT_VOLUME_DB: i8 = db_for(AudioOutput::Speaker, Volume(MAX_VOLUME / 2));
+const BOOT_VOLUME_DB: i8 = db_for(AudioOutput::Speaker, START_VOLUME);
 
 /// The level the codec should be playing at, in whole dB, or [`NO_VOLUME`].
 ///

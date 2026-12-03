@@ -342,11 +342,13 @@ pub const INIT_ANALOG: &[(u8, u8, u8)] = &[
     // console.
     (1, page1::MICBIAS, 0x09),
     (1, page1::OUTPUT_MIXER_ROUTING, 0x44),
-    // Route each analog volume control to its driver at 0 dB. Without D7 the
+    // Route each analog volume control to its driver at -9 dB (D6-D0 = 18,
+    // in 0.5 dB steps), stock firmware's setting; the volume steps' DAC
+    // levels assume it. Without D7 the
     // mixer reaches no amplifier at all, and the reset gain is -78 dB.
-    (1, page1::HPL_ANALOG_VOLUME, 0x80),
-    (1, page1::HPR_ANALOG_VOLUME, 0x80),
-    (1, page1::SPK_ANALOG_VOLUME, 0x80),
+    (1, page1::HPL_ANALOG_VOLUME, 0x92),
+    (1, page1::HPR_ANALOG_VOLUME, 0x92),
+    (1, page1::SPK_ANALOG_VOLUME, 0x92),
     (1, page1::HPL_DRIVER_GAIN, 0x06),
     (1, page1::HPR_DRIVER_GAIN, 0x06),
     // 6 dB, the lowest the class-D stage offers, and muted until
@@ -496,9 +498,9 @@ mod tests {
             w(vec![0x00, 0x01]), // select page 1
             w(vec![0x2E, 0x09]), // MICBIAS at 2 V, up even on an empty jack
             w(vec![0x23, 0x44]), // DAC to output mixer routing
-            w(vec![0x24, 0x80]), // left analog volume to HPL: routed, 0 dB
-            w(vec![0x25, 0x80]), // right analog volume to HPR: routed, 0 dB
-            w(vec![0x26, 0x80]), // left analog volume to speaker: routed, 0 dB
+            w(vec![0x24, 0x92]), // left analog volume to HPL: routed, -9 dB
+            w(vec![0x25, 0x92]), // right analog volume to HPR: routed, -9 dB
+            w(vec![0x26, 0x92]), // left analog volume to speaker: routed, -9 dB
             w(vec![0x28, 0x06]), // HPL driver gain
             w(vec![0x29, 0x06]), // HPR driver gain
             w(vec![0x2A, 0x00]), // speaker driver gain: 6 dB, muted
