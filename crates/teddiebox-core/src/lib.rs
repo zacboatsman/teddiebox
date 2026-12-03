@@ -2,6 +2,7 @@
 
 pub mod battery;
 pub mod checksum;
+pub mod crash;
 pub mod cue;
 pub mod cushion;
 pub mod i2c;
