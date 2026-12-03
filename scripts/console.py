@@ -10,8 +10,9 @@ the firmware's parser does not need, and would leave the terminal broken if
 this crashed.
 
 **Only one program may use the port at a time.** Who holds it is found from
-`/proc`, not by matching command lines: a name match would block on an editor
-that has this file open, and miss a `cat /dev/ttyUSB0` or a stray picocom.
+`/proc`, or from `lsof` on a system without one (macOS), not by matching
+command lines: a name match would block on an editor that has this file open,
+and miss a `cat /dev/ttyUSB0` or a stray picocom.
 
 `--self-test` runs the logic below without a box attached.
 """
@@ -23,7 +24,8 @@ import select
 import subprocess
 import sys
 
-DEFAULT_PORT = "/dev/ttyUSB0"
+# The variable scripts/flash.sh reads, so one setting serves both.
+DEFAULT_PORT = os.environ.get("PORT", "/dev/ttyUSB0")
 
 
 def frame(line):
@@ -46,12 +48,48 @@ def command_of(proc_root, pid):
     return " ".join(raw.decode("utf-8", "replace").split("\0")).strip() or "?"
 
 
-def port_owners(port, proc_root="/proc", my_pid=None):
+def port_owners(port, my_pid=None):
     """Every process holding `port` open, as `pid command` lines.
 
-    Processes belonging to another user are invisible here — their `fd`
-    directory cannot be read — so an empty answer means "nothing of yours",
-    which is the case that matters at a bench.
+    Processes belonging to another user are invisible to both lookups, so an
+    empty answer means "nothing of yours", which is the case that matters at a
+    bench.
+    """
+    if os.path.isdir("/proc"):
+        return proc_owners(port, my_pid=my_pid)
+    try:
+        # Exits 1 when nothing holds the port, so the status says nothing.
+        listed = subprocess.run(["lsof", "-F", "pc", "--", port], capture_output=True, text=True)
+    except FileNotFoundError:
+        sys.exit("console: no /proc and no lsof, so nothing can tell who holds the port")
+    return lsof_owners(listed.stdout, my_pid=my_pid)
+
+
+def lsof_owners(listed, my_pid=None):
+    """The owners in `lsof -F pc` output, as `pid command` lines.
+
+    `-F` prints one field per line, named by its first character: `p` starts a
+    process and `c` is its command. The `f` lines after them name descriptors
+    and are not needed.
+    """
+    owners = []
+    pid = None
+    for line in listed.splitlines():
+        tag, value = line[:1], line[1:]
+        if tag == "p":
+            pid = value
+        elif tag == "c" and pid is not None:
+            if my_pid is None or int(pid) != my_pid:
+                owners.append(f"{pid} {value}")
+            pid = None
+    return owners
+
+
+def proc_owners(port, proc_root="/proc", my_pid=None):
+    """Every process holding `port` open, found from `proc_root`.
+
+    A process's `fd` directory is unreadable to other users, so their
+    processes are skipped.
     """
     target = os.path.realpath(port)
     owners = []
@@ -106,22 +144,33 @@ def self_test():
         os.makedirs(os.path.join(proc, "self"))
         os.makedirs(os.path.join(proc, "126"))
 
-        owners = port_owners(port, proc_root=proc)
+        owners = proc_owners(port, proc_root=proc)
         assert len(owners) == 1, owners
         assert owners[0].startswith("123 cat "), owners
-        assert port_owners(port, proc_root=proc, my_pid=123) == []
-        assert port_owners(elsewhere, proc_root=proc) == ["124 python3 scripts/bench-console.py"]
+        assert proc_owners(port, proc_root=proc, my_pid=123) == []
+        assert proc_owners(elsewhere, proc_root=proc) == ["124 python3 scripts/bench-console.py"]
         # A second holder of the same port is reported too, rather than the
         # first one found standing in for all of them.
         fake("127", ["picocom", port], [port])
-        assert len(port_owners(port, proc_root=proc)) == 2
+        assert len(proc_owners(port, proc_root=proc)) == 2
+
+    # Two holders as macOS's lsof lists them, each with its descriptor line.
+    listed = "p501\ncscreen\nf3\np502\ncpython3.12\nf5\n"
+    assert lsof_owners(listed) == ["501 screen", "502 python3.12"]
+    assert lsof_owners(listed, my_pid=502) == ["501 screen"]
+    # Nothing holds the port: lsof prints nothing.
+    assert lsof_owners("") == []
 
     print("self-test ok")
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--port", default=DEFAULT_PORT)
+    ap.add_argument(
+        "--port",
+        default=DEFAULT_PORT,
+        help="serial port; defaults to $PORT, else /dev/ttyUSB0",
+    )
     ap.add_argument("--log", help="tee the session to a file, so it is still a record")
     ap.add_argument(
         "--check-owner",
