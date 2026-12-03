@@ -199,7 +199,7 @@ Options:
 | `tilt_and_tap` | `yes` | slapping the box skips chapters and leaning it seeks. `yes`/`no`, as for `ears_skip` |
 | `tap_forward` | `left` | which side's slap skips forward: `left` or `right` |
 | `telemetry` | `yes` | tells teddyCloud what happens to the box, as a stock box does: figures placed and lifted, what plays, ears, volume, slaps, tilts, charger and headphones. teddyCloud shows it live and publishes it over MQTT. Sent at the end of each connection the box makes anyway, so it never turns the radio on by itself; what does not fit 1.4 KB before then is dropped. `yes`/`no`, as for `ears_skip` |
-| `language` | `de` | which of the card's system sounds the box speaks: `de`, `en-gb`, `en-us` or `fr` |
+| `language` | `de` | which of the card's system sounds the box speaks: `de`, `en-gb`, `en-us` or `fr`. As on a stock box, the ones the card lacks are fetched from teddyCloud while the box is idle |
 
 A file without `ssid` or `server` is rejected.
 

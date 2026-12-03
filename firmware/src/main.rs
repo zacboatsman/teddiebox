@@ -15,6 +15,7 @@ mod index;
 mod inputs;
 mod led;
 mod libc_shim;
+mod missing_sounds;
 mod motion;
 mod net;
 mod nfc;
@@ -1021,6 +1022,8 @@ fn read_configuration_once(card: &storage::Mounted, done: &mut bool) {
             SOUND_REQUEST.store(Sound::ConfigError.file(), Ordering::Relaxed);
         }
     }
+    // In the card's language, which the config just gave.
+    missing_sounds::list(card);
 }
 
 /// Takes what teddyCloud says of its settings, for every one the card does
@@ -1401,6 +1404,7 @@ fn gather_events(card: Option<&storage::Mounted>, placed: &mut Placed) -> [Optio
 /// figure.
 fn gather_fetch_outcome(placed: &Placed) -> Option<Event> {
     let (outcome, outcome_ruid) = transfer(Transfer::take_outcome)?;
+    missing_sounds::ended(outcome_ruid);
     match teddiebox_core::plate::settle_fetch_outcome(placed.answering(outcome_ruid), outcome) {
         // The figure it was for is still on the box. (The reducer checks
         // the identity again before acting.)
@@ -1946,6 +1950,7 @@ async fn media(
         // does this work itself, and one placed during priming uses the same
         // connection.
         maybe_prime_net(&mut primed, configured, &placed, card.as_ref());
+        missing_sounds::maybe_fetch(configured, &placed);
 
         // Every pass, not only when a figure moved: ear presses are
         // independent of the box.
