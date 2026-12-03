@@ -325,6 +325,12 @@ depth = 3
 functions = 'mbedtls_cipher_\w+|mbedtls_gcm_[\w$]+|gcm_[\w$]+'
 depth = 8
 
+# Sorting the networks heard: at most `MAX_NETWORKS`, 7, below the 32 where
+# `sort_unstable` first partitions and recurses.
+[[recursion]]
+functions = 'core::slice::sort::.*teddiebox_core::networks::join_order.*'
+depth = 1
+
 # Formatting a value whose formatting formats another nests
 # `core::fmt::write`. Weighed from the image: see `formatting_bound`.
 [[recursion]]

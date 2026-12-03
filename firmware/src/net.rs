@@ -18,7 +18,7 @@ use esp_radio::wifi::{
     sta::StationConfig, AuthenticationMethodConfig, Config as WifiConfig, ConnectionError,
     ControllerConfig, DisconnectReason, Interface, Password, Ssid, WifiController, WifiError,
 };
-use teddiebox_config::{Config, Security};
+use teddiebox_config::{Network, Security};
 use teddiebox_core::{heapless, scan};
 
 /// The network the box raises when both ears are held at boot.
@@ -200,6 +200,14 @@ impl<'d, const SOCKETS: usize> Radio<'d, SOCKETS> {
         }
     }
 
+    /// The network the box joined last, while it is remembered.
+    pub fn last_joined(&self) -> Option<heapless::String<{ teddiebox_config::MAX_SSID }>> {
+        self.joined
+            .borrow()
+            .as_ref()
+            .map(|joined| joined.ssid.clone())
+    }
+
     /// Asks the radio what access points it can hear.
     ///
     /// Needs no credentials, [`Interface`] or network stack: a controller is
@@ -209,8 +217,8 @@ impl<'d, const SOCKETS: usize> Radio<'d, SOCKETS> {
     /// A scan cannot fail because of a password or an address, so an empty
     /// result points at the radio, the antenna or the surroundings.
     ///
-    /// Keeps the strongest access points heard in `out`, and says how many
-    /// it kept and how many it heard.
+    /// Keeps the strongest access points heard that `wanted` accepts in
+    /// `out`, and says how many it kept and how many it heard.
     ///
     /// One channel at a time, taking that channel's records before the next:
     /// the driver keeps a record of every access point a scan hears, with no
@@ -225,7 +233,11 @@ impl<'d, const SOCKETS: usize> Radio<'d, SOCKETS> {
     ///
     /// **No timeout here**; the caller decides how long to wait, as for
     /// [`Session::connect`].
-    pub async fn scan(&mut self, out: &mut [AccessPointInfo]) -> Result<Heard, Error> {
+    pub async fn scan(
+        &mut self,
+        out: &mut [AccessPointInfo],
+        wanted: impl Fn(&AccessPointInfo) -> bool,
+    ) -> Result<Heard, Error> {
         let mut controller = WifiController::new(self.wifi.reborrow(), controller_config())?;
         let mut heard = Heard { kept: 0, all: 0 };
         for channel in CHANNELS {
@@ -242,7 +254,9 @@ impl<'d, const SOCKETS: usize> Radio<'d, SOCKETS> {
                 });
             for ap in controller.scan_async(&config).await? {
                 heard.all += 1;
-                scan::keep_strongest(out, &mut heard.kept, ap, |ap| ap.signal_strength);
+                if wanted(&ap) {
+                    scan::keep_strongest(out, &mut heard.kept, ap, |ap| ap.signal_strength);
+                }
             }
         }
         Ok(heard)
@@ -262,7 +276,7 @@ impl<'d, const SOCKETS: usize> Radio<'d, SOCKETS> {
     /// neither.
     pub fn acquire(
         &mut self,
-        config: &Config,
+        network: &Network,
         key: &str,
         seed: u64,
     ) -> Result<(Session<'_>, Link<'_>), Error> {
@@ -270,10 +284,10 @@ impl<'d, const SOCKETS: usize> Radio<'d, SOCKETS> {
             .joined
             .borrow()
             .as_ref()
-            .filter(|joined| joined.ssid == config.ssid)
+            .filter(|joined| joined.ssid == network.ssid)
             .map(|joined| (joined.bssid, joined.channel));
         let attempt = |key: &str| -> Result<Attempt, Error> {
-            let authentication = match config.security() {
+            let authentication = match network.security() {
                 Security::Open => AuthenticationMethodConfig::Open,
                 // A minimum, so WPA3 access points still work; WEP is refused.
                 Security::Passphrase(_) => {
@@ -281,7 +295,7 @@ impl<'d, const SOCKETS: usize> Radio<'d, SOCKETS> {
                 }
             };
             let station = StationConfig::default()
-                .with_ssid(Ssid::try_from(config.ssid.as_str())?)
+                .with_ssid(Ssid::try_from(network.ssid.as_str())?)
                 .with_authentication(authentication);
             Ok(match hint {
                 Some((bssid, channel)) => Attempt {
@@ -295,10 +309,10 @@ impl<'d, const SOCKETS: usize> Radio<'d, SOCKETS> {
             })
         };
         let given = attempt(key)?;
-        let passphrase = if key == config.password.as_str() {
+        let passphrase = if key == network.password.as_str() {
             None
         } else {
-            Some(attempt(&config.password)?)
+            Some(attempt(&network.password)?)
         };
 
         // Taken before creating the controller, so the modem is not powered
@@ -320,7 +334,7 @@ impl<'d, const SOCKETS: usize> Radio<'d, SOCKETS> {
                 controller,
                 stack,
                 joined: &self.joined,
-                ssid: config.ssid.clone(),
+                ssid: network.ssid.clone(),
                 unhinted: given.unhinted,
                 passphrase,
             },

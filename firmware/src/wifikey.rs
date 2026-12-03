@@ -203,16 +203,24 @@ pub fn pass(schedule: &mut Schedule, credentials: impl FnOnce() -> Option<Config
     let Some(config) = credentials() else {
         return;
     };
-    let stored = key_for(&config.ssid, &config.password).is_some();
-    let current = (config.ssid.as_bytes(), config.password.as_bytes());
+    // The network a join has just proven, if the card still names it.
+    let Some(network) = config
+        .networks
+        .iter()
+        .find(|network| schedule.is_proved(network.ssid.as_bytes(), network.password.as_bytes()))
+    else {
+        return;
+    };
+    let stored = key_for(&network.ssid, &network.password).is_some();
+    let current = (network.ssid.as_bytes(), network.password.as_bytes());
     if let Pass::Done(psk) = schedule.pass(Some(current), stored, playing, DERIVE_SLICE) {
-        esp_println::println!("teddiebox: wifikey derived a key for {}", config.ssid);
-        if !store(
-            &config.ssid,
-            &config.password,
-            &psk,
-            &[config.ssid.as_bytes()],
-        ) {
+        esp_println::println!("teddiebox: wifikey derived a key for {}", network.ssid);
+        let keep: teddiebox_core::heapless::Vec<&[u8], { teddiebox_config::MAX_NETWORKS }> = config
+            .networks
+            .iter()
+            .map(|network| network.ssid.as_bytes())
+            .collect();
+        if !store(&network.ssid, &network.password, &psk, &keep) {
             esp_println::println!("teddiebox: wifikey not deriving again this boot");
             WRITABLE.store(false, Ordering::Relaxed);
         }

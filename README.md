@@ -194,8 +194,8 @@ Options:
 
 | key | default | |
 |---|---|---|
-| `ssid` | required | WiFi network, up to 32 characters |
-| `password` | empty | WiFi passphrase, up to 63 characters. Empty for an open network |
+| `ssid` | required | WiFi network, up to 32 characters. Up to seven `ssid` lines, as on a stock box: the box joins the one it joined last, else the strongest it hears |
+| `password` | empty | WiFi passphrase, up to 63 characters. The first `password` line is the first network's, the second the second's; a network without one is open |
 | `server` | required | `host:port` of your teddyCloud, up to 64 characters. Only letters, digits, `.`, `-`, `_` and `:` |
 | `ears_skip` | `yes` | holding an ear skips a chapter. `yes`/`no`, `true`/`false` or `1`/`0`. `no` gives stock ear behaviour, see [Chapter skip](#chapter-skip) |
 | `update_url` | none | `https://` URL of an update manifest, up to 128 characters. Without it the box never checks for updates, see [Updates over the air](#updates-over-the-air). An empty value is an error |

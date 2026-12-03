@@ -301,7 +301,7 @@ fn the_config_file_can_be_opened_by_the_name_the_crate_publishes() {
         .expect("the bytes that came off the filesystem did not parse");
 
     // Then
-    assert_eq!(config.ssid.as_str(), "HomeNet");
+    assert_eq!(config.networks[0].ssid.as_str(), "HomeNet");
     assert_eq!(config.server.as_str(), "box.lan:80");
 }
 

@@ -17,7 +17,7 @@
 //! error: `ears_skip = ture` is a typo, and reporting it is better than
 //! guessing.
 
-use heapless::String;
+use heapless::{String, Vec};
 
 /// The file's name in the card's root directory.
 ///
@@ -37,16 +37,38 @@ pub const FILENAME: &str = "CONFIG.TXT";
 
 pub const MAX_SSID: usize = 32;
 pub const MAX_PASSWORD: usize = 63;
+/// Networks a card can name: stock's seven (`wifi.slots`).
+pub const MAX_NETWORKS: usize = 7;
 pub const MAX_SERVER: usize = 64;
 /// The example on [`Config::update_url`] is 55 characters; 128 leaves room for
 /// a longer path.
 pub const MAX_UPDATE_URL: usize = 128;
 
+/// A network the box may join.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Network {
+    pub ssid: String<MAX_SSID>,
+    /// The WiFi passphrase; empty for an open network. See
+    /// [`Network::security`].
+    pub password: String<MAX_PASSWORD>,
+}
+
+impl Network {
+    /// How to join it: an empty password means an open network.
+    pub fn security(&self) -> Security<'_> {
+        if self.password.is_empty() {
+            Security::Open
+        } else {
+            Security::Passphrase(&self.password)
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    pub ssid: String<MAX_SSID>,
-    /// The WiFi passphrase; empty for an open network. See [`Config::security`].
-    pub password: String<MAX_PASSWORD>,
+    /// The networks the card names, in its order. The n-th `password` line
+    /// belongs to the n-th `ssid` line; a network without one is open.
+    pub networks: Vec<Network, MAX_NETWORKS>,
     /// `host:port` of the teddyCloud server.
     pub server: String<MAX_SERVER>,
     /// Whether holding an ear skips a chapter.
@@ -140,17 +162,6 @@ pub enum Security<'a> {
     Passphrase(&'a str),
 }
 
-impl Config {
-    /// How to join [`Config::ssid`]: an empty password means an open network.
-    pub fn security(&self) -> Security<'_> {
-        if self.password.is_empty() {
-            Security::Open
-        } else {
-            Security::Passphrase(&self.password)
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigError {
     MissingSsid,
@@ -169,6 +180,10 @@ pub enum ConfigError {
     /// turns OTA off). But `update_url =` with nothing after it is probably a
     /// mistake, so it gets its own error.
     EmptyUpdateUrl,
+    /// More than [`MAX_NETWORKS`] `ssid` lines.
+    TooManyNetworks,
+    /// More `password` lines than `ssid` lines.
+    PasswordWithoutSsid,
 }
 
 /// Writes `text` into `out` with one key changed, added or taken out.
@@ -299,8 +314,7 @@ impl Settings {
     pub const fn new() -> Self {
         Self {
             held: Config {
-                ssid: String::new(),
-                password: String::new(),
+                networks: Vec::new(),
                 server: String::new(),
                 ears_skip: true,
                 update_url: None,
@@ -337,13 +351,15 @@ impl Settings {
         self.held = self.overridden.merge(card, &self.held);
     }
 
+    /// Sets the first network's name.
     pub fn set_ssid(&mut self, value: String<MAX_SSID>) {
-        self.held.ssid = value;
+        first_network(&mut self.held.networks).ssid = value;
         self.overridden.ssid = true;
     }
 
+    /// Sets the first network's passphrase.
     pub fn set_password(&mut self, value: String<MAX_PASSWORD>) {
-        self.held.password = value;
+        first_network(&mut self.held.networks).password = value;
         self.overridden.password = true;
     }
 
@@ -357,11 +373,24 @@ impl Settings {
     /// A passphrase is not needed: without one the network is open (see
     /// [`Config::security`]).
     pub fn credentials(&self) -> Option<&Config> {
-        if self.held.ssid.is_empty() {
+        if self
+            .held
+            .networks
+            .iter()
+            .all(|network| network.ssid.is_empty())
+        {
             return None;
         }
         Some(&self.held)
     }
+}
+
+/// The first network, made empty if there is none.
+fn first_network(networks: &mut Vec<Network, MAX_NETWORKS>) -> &mut Network {
+    if networks.is_empty() {
+        let _ = networks.push(Network::default());
+    }
+    &mut networks[0]
 }
 
 impl Default for Settings {
@@ -435,19 +464,26 @@ impl Overridden {
     /// Takes the card's value for every setting that was *not* typed.
     ///
     /// Per field: typing a passphrase must not keep an old SSID from before
-    /// the card was read.
+    /// the card was read. What was typed is the first network's; the card's
+    /// others follow it.
     pub fn merge(self, card: Config, held: &Config) -> Config {
+        let mut networks = card.networks;
+        let typed = held.networks.first();
+        if self.ssid || self.password {
+            let first = first_network(&mut networks);
+            if self.ssid {
+                first.ssid = typed
+                    .map(|network| network.ssid.clone())
+                    .unwrap_or_default();
+            }
+            if self.password {
+                first.password = typed
+                    .map(|network| network.password.clone())
+                    .unwrap_or_default();
+            }
+        }
         Config {
-            ssid: if self.ssid {
-                held.ssid.clone()
-            } else {
-                card.ssid
-            },
-            password: if self.password {
-                held.password.clone()
-            } else {
-                card.password
-            },
+            networks,
             server: if self.server {
                 held.server.clone()
             } else {
@@ -513,8 +549,8 @@ impl Config {
 
 /// The values read so far, before the file is known to be complete.
 struct Fields {
-    ssid: Option<String<MAX_SSID>>,
-    password: String<MAX_PASSWORD>,
+    ssids: Vec<String<MAX_SSID>, MAX_NETWORKS>,
+    passwords: Vec<String<MAX_PASSWORD>, MAX_NETWORKS>,
     server: Option<String<MAX_SERVER>>,
     ears_skip: bool,
     update_url: Option<String<MAX_UPDATE_URL>>,
@@ -530,8 +566,8 @@ struct Fields {
 impl Default for Fields {
     fn default() -> Self {
         Self {
-            ssid: None,
-            password: String::new(),
+            ssids: Vec::new(),
+            passwords: Vec::new(),
             server: None,
             ears_skip: true,
             update_url: None,
@@ -555,11 +591,17 @@ impl Fields {
         match key {
             "ssid" => {
                 let value = strip_comment(value);
-                self.ssid = Some(String::try_from(value).map_err(|_| ConfigError::ValueTooLong)?);
+                let ssid = String::try_from(value).map_err(|_| ConfigError::ValueTooLong)?;
+                self.ssids
+                    .push(ssid)
+                    .map_err(|_| ConfigError::TooManyNetworks)?;
             }
             // No comment stripping: see the module docs.
             "password" => {
-                self.password = String::try_from(value).map_err(|_| ConfigError::ValueTooLong)?;
+                let password = String::try_from(value).map_err(|_| ConfigError::ValueTooLong)?;
+                self.passwords
+                    .push(password)
+                    .map_err(|_| ConfigError::PasswordWithoutSsid)?;
             }
             "server" => {
                 let value = strip_comment(value);
@@ -626,12 +668,23 @@ impl Fields {
     /// An empty key counts as missing. An empty password is allowed, for open
     /// networks.
     fn finish(self) -> Result<Config, ConfigError> {
+        if self.ssids.is_empty() || self.ssids.iter().any(|ssid| ssid.is_empty()) {
+            return Err(ConfigError::MissingSsid);
+        }
+        if self.passwords.len() > self.ssids.len() {
+            return Err(ConfigError::PasswordWithoutSsid);
+        }
+        let mut passwords = self.passwords.into_iter();
+        let networks = self
+            .ssids
+            .into_iter()
+            .map(|ssid| Network {
+                ssid,
+                password: passwords.next().unwrap_or_default(),
+            })
+            .collect();
         Ok(Config {
-            ssid: self
-                .ssid
-                .filter(|s| !s.is_empty())
-                .ok_or(ConfigError::MissingSsid)?,
-            password: self.password,
+            networks,
             server: self
                 .server
                 .filter(|s| !s.is_empty())
@@ -704,7 +757,7 @@ mod tests {
         let c = Config::parse(text).unwrap();
 
         // Then
-        assert_eq!(c.ssid.as_str(), "net#1");
+        assert_eq!(c.networks[0].ssid.as_str(), "net#1");
     }
 
     /// Wi-Fi passwords often contain `#`, so the password keeps everything.
@@ -717,7 +770,7 @@ mod tests {
         let c = Config::parse(text).unwrap();
 
         // Then
-        assert_eq!(c.password.as_str(), "hunter2 #1");
+        assert_eq!(c.networks[0].password.as_str(), "hunter2 #1");
     }
 
     /// Allowed, for open networks.
@@ -730,7 +783,7 @@ mod tests {
         let c = Config::parse(text).unwrap();
 
         // Then
-        assert_eq!(c.password.as_str(), "");
+        assert_eq!(c.networks[0].password.as_str(), "");
     }
 
     #[test]
@@ -742,8 +795,8 @@ mod tests {
         let c = Config::parse(text).unwrap();
 
         // Then
-        assert_eq!(c.ssid.as_str(), "HomeNet");
-        assert_eq!(c.password.as_str(), "hunter2");
+        assert_eq!(c.networks[0].ssid.as_str(), "HomeNet");
+        assert_eq!(c.networks[0].password.as_str(), "hunter2");
         assert_eq!(c.server.as_str(), "10.0.0.5:8080");
     }
 
@@ -756,7 +809,7 @@ mod tests {
         let c = Config::parse(text).unwrap();
 
         // Then
-        assert_eq!(c.ssid.as_str(), "HomeNet");
+        assert_eq!(c.networks[0].ssid.as_str(), "HomeNet");
         assert_eq!(c.server.as_str(), "box.lan:8080");
     }
 
@@ -769,7 +822,7 @@ mod tests {
         let c = Config::parse(text).unwrap();
 
         // Then
-        assert_eq!(c.ssid.as_str(), "HomeNet");
+        assert_eq!(c.networks[0].ssid.as_str(), "HomeNet");
         assert_eq!(c.server.as_str(), "box.lan:8080");
     }
 
@@ -782,7 +835,7 @@ mod tests {
         let c = Config::parse(text).unwrap();
 
         // Then
-        assert_eq!(c.ssid.as_str(), "HomeNet");
+        assert_eq!(c.networks[0].ssid.as_str(), "HomeNet");
         assert_eq!(c.server.as_str(), "box.lan:8080");
     }
 
@@ -795,7 +848,7 @@ mod tests {
         let c = Config::parse(text).unwrap();
 
         // Then
-        assert!(c.password.is_empty());
+        assert!(c.networks[0].password.is_empty());
     }
 
     #[test]
@@ -807,7 +860,7 @@ mod tests {
         let c = Config::parse(text).unwrap();
 
         // Then
-        assert_eq!(c.password.as_str(), "a=b=c");
+        assert_eq!(c.networks[0].password.as_str(), "a=b=c");
     }
 
     #[test]
@@ -990,7 +1043,7 @@ mod tests {
         let c = Config::parse_read(raw, raw.len() + 1).unwrap();
 
         // Then
-        assert_eq!(c.ssid.as_str(), "A");
+        assert_eq!(c.networks[0].ssid.as_str(), "A");
     }
 
     /// Bytes that are not UTF-8 text are not a config file.
@@ -1028,7 +1081,7 @@ mod tests {
         // Then
         assert!(merged.ears_skip, "the card undid the override");
         assert_eq!(
-            merged.ssid.as_str(),
+            merged.networks[0].ssid.as_str(),
             "FromCard",
             "and the rest still came from the card"
         );
@@ -1044,7 +1097,7 @@ mod tests {
         let merged = Overridden::default().merge(card(), &held);
 
         // Then
-        assert_eq!(merged.ssid.as_str(), "FromCard");
+        assert_eq!(merged.networks[0].ssid.as_str(), "FromCard");
         assert_eq!(merged.server.as_str(), "card:1");
         assert!(!merged.ears_skip);
     }
@@ -1055,7 +1108,7 @@ mod tests {
     fn overrides_are_per_field() {
         // Given: only the passphrase typed
         let mut held = card();
-        held.password = heapless::String::try_from("typed").unwrap();
+        held.networks[0].password = heapless::String::try_from("typed").unwrap();
         let overridden = Overridden {
             password: true,
             ..Overridden::default()
@@ -1065,8 +1118,8 @@ mod tests {
         let merged = overridden.merge(card(), &held);
 
         // Then
-        assert_eq!(merged.password.as_str(), "typed");
-        assert_eq!(merged.ssid.as_str(), "FromCard");
+        assert_eq!(merged.networks[0].password.as_str(), "typed");
+        assert_eq!(merged.networks[0].ssid.as_str(), "FromCard");
         assert_eq!(merged.server.as_str(), "card:1");
     }
 
@@ -1209,7 +1262,7 @@ mod tests {
         settings.take_card(card());
 
         // Then
-        assert_eq!(settings.config().ssid.as_str(), "Typed");
+        assert_eq!(settings.config().networks[0].ssid.as_str(), "Typed");
         assert!(settings.config().ears_skip);
         assert_eq!(settings.config().server.as_str(), "card:1");
     }
@@ -1226,7 +1279,7 @@ mod tests {
         settings.set_ssid(String::try_from("Typed").unwrap());
 
         // Then
-        assert_eq!(settings.config().ssid.as_str(), "Typed");
+        assert_eq!(settings.config().networks[0].ssid.as_str(), "Typed");
         assert_eq!(settings.config().server.as_str(), "card:1");
     }
 
@@ -1254,7 +1307,7 @@ mod tests {
         let c = Config::parse(text).unwrap();
 
         // Then
-        assert_eq!(c.security(), Security::Open);
+        assert_eq!(c.networks[0].security(), Security::Open);
     }
 
     #[test]
@@ -1266,7 +1319,7 @@ mod tests {
         let c = Config::parse(text).unwrap();
 
         // Then
-        assert_eq!(c.security(), Security::Passphrase("hunter22"));
+        assert_eq!(c.networks[0].security(), Security::Passphrase("hunter22"));
     }
 
     #[test]
@@ -1590,7 +1643,7 @@ mod tests {
             merged.update_url.as_deref(),
             Some("https://typed/teddiebox.txt")
         );
-        assert_eq!(merged.ssid.as_str(), "FromCard");
+        assert_eq!(merged.networks[0].ssid.as_str(), "FromCard");
     }
 
     #[test]
@@ -1738,5 +1791,72 @@ mod tests {
 
         // Then
         assert_eq!(languages, [None; 3]);
+    }
+
+    /// Stock keeps seven (`wifi.slots`); the card lists them in order.
+    #[test]
+    fn several_networks_are_read_in_order_with_their_passwords() {
+        // Given
+        let text = "ssid = Home\npassword = one\nssid = Grandma\nssid = Cafe\n\
+                    password = two\nserver = s:1\n";
+
+        // When
+        let c = Config::parse(text).unwrap();
+
+        // Then: the n-th password is the n-th network's; one without is open
+        let networks: std::vec::Vec<_> = c
+            .networks
+            .iter()
+            .map(|network| (network.ssid.as_str(), network.password.as_str()))
+            .collect();
+        assert_eq!(
+            networks,
+            [("Home", "one"), ("Grandma", "two"), ("Cafe", "")]
+        );
+    }
+
+    #[test]
+    fn more_than_seven_networks_are_refused() {
+        // Given
+        let text = format!("{}server = s:1\n", "ssid = N\n".repeat(MAX_NETWORKS + 1));
+
+        // When
+        let parsed = Config::parse(&text);
+
+        // Then
+        assert_eq!(parsed.err(), Some(ConfigError::TooManyNetworks));
+    }
+
+    #[test]
+    fn a_password_with_no_network_of_its_own_is_refused() {
+        // Given
+        let text = "ssid = Home\npassword = one\npassword = two\nserver = s:1\n";
+
+        // When
+        let parsed = Config::parse(text);
+
+        // Then
+        assert_eq!(parsed.err(), Some(ConfigError::PasswordWithoutSsid));
+    }
+
+    /// The console's `net ssid` names the first network; the card's others
+    /// stay.
+    #[test]
+    fn a_typed_ssid_replaces_only_the_first_network() {
+        // Given
+        let mut settings = Settings::new();
+        settings.set_ssid(String::try_from("Typed").unwrap());
+
+        // When
+        settings.take_card(Config::parse("ssid = Home\nssid = Grandma\nserver = s:1\n").unwrap());
+
+        // Then
+        let ssids: std::vec::Vec<_> = settings
+            .config()
+            .networks
+            .iter()
+            .map(|network| network.ssid.as_str())
+            .collect();
+        assert_eq!(ssids, ["Typed", "Grandma"]);
     }
 }

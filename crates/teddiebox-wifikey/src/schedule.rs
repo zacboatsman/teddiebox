@@ -61,6 +61,11 @@ impl Schedule {
         self.proved = Some(fingerprint);
     }
 
+    /// Whether a join has just proven these credentials.
+    pub fn is_proved(&self, ssid: &[u8], passphrase: &[u8]) -> bool {
+        self.proved == Some(fingerprint(ssid, passphrase))
+    }
+
     /// One idle pass: `current` is what the box would join with now, and
     /// `stored` says whether a key for it is already kept.
     ///
