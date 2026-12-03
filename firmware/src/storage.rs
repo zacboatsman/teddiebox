@@ -43,6 +43,7 @@ use esp_hal::spi::master::{Config as SpiConfig, Spi};
 use esp_hal::time::Rate;
 use static_cell::ConstStaticCell;
 use teddiebox_core::checksum::Crc32;
+use teddiebox_core::sounds::is_sound_directory;
 use teddiebox_core::walk::{Action, Cursor, Found, MAX_DEPTH};
 use teddiebox_download::{hex8, parse_hex8, ContentPath, Sidecar, MAX_SIDECAR};
 use teddiebox_taf::{PageSource, PAGE_SIZE};
@@ -441,7 +442,10 @@ impl Mounted {
         let mut folders = 0;
         while let Some(folder) = nth_entry(&self.volumes, cache, folders) {
             folders += 1;
-            let Some(directory) = parse_hex8(folder.name.base_name()).filter(|_| folder.is_dir)
+            // A language's sounds are the box's own, not a story it
+            // downloaded: never removed, never asked about.
+            let Some(directory) = parse_hex8(folder.name.base_name())
+                .filter(|&directory| folder.is_dir && !is_sound_directory(directory))
             else {
                 continue;
             };

@@ -20,6 +20,45 @@ pub const fn content_directory(language: Language) -> u32 {
     }
 }
 
+/// Whether `directory` under `CONTENT/` holds a language's sounds rather than
+/// a figure's story.
+pub const fn is_sound_directory(directory: u32) -> bool {
+    directory <= 3
+}
+
+/// Sounds a language has, by file ID: the ones stock fetches when they are
+/// missing.
+pub const SYSTEM_SOUNDS: u32 = 25;
+
+/// The sounds a language's directory lacks, one bit per file ID below
+/// [`SYSTEM_SOUNDS`]. Each is taken once, as stock clears its bit before it
+/// asks, so a sound the server does not have is not asked for again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Missing(u32);
+
+impl Missing {
+    pub const NONE: Self = Self(0);
+
+    /// The sounds `present` says are not there.
+    pub fn of(present: impl Fn(u32) -> bool) -> Self {
+        Self(
+            (0..SYSTEM_SOUNDS)
+                .filter(|&id| !present(id))
+                .fold(0, |bits, id| bits | 1 << id),
+        )
+    }
+
+    /// The lowest missing file ID, which counts as asked for from now on.
+    pub fn take_next(&mut self) -> Option<u32> {
+        if self.0 == 0 {
+            return None;
+        }
+        let id = self.0.trailing_zeros();
+        self.0 &= !(1 << id);
+        Some(id)
+    }
+}
+
 /// A sound the box plays about itself, as the file ID within a language.
 ///
 /// Only the sounds the firmware uses are named. The rest are error messages,
@@ -235,6 +274,47 @@ mod tests {
                 all[i]
             );
         }
+    }
+
+    #[test]
+    fn missing_sounds_are_taken_lowest_first_and_once() {
+        // Given: a language with everything but sounds 3 and 17
+        let mut missing = Missing::of(|id| id != 3 && id != 17);
+
+        // When
+        let taken = [
+            missing.take_next(),
+            missing.take_next(),
+            missing.take_next(),
+        ];
+
+        // Then
+        assert_eq!(taken, [Some(3), Some(17), None]);
+    }
+
+    /// Stock's 25: file IDs 0 to 24.
+    #[test]
+    fn an_empty_directory_misses_stock_s_twenty_five() {
+        // Given
+        let mut missing = Missing::of(|_| false);
+
+        // When
+        let count = core::iter::from_fn(|| missing.take_next()).count();
+
+        // Then
+        assert_eq!(count, 25);
+    }
+
+    #[test]
+    fn the_four_language_directories_hold_sounds_and_no_other_does() {
+        // Given
+        let directories = [0, 3, 4, 0x1C2D_3E4F];
+
+        // When
+        let sounds = directories.map(is_sound_directory);
+
+        // Then
+        assert_eq!(sounds, [true, true, false, false]);
     }
 
     /// The four directories, written as literals so the test can disagree
