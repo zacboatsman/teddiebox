@@ -11,7 +11,9 @@
 //! is known *about* them.
 
 use crate::Sidecar;
-use crate::{is_whole, place, CardSays, ContentPath, Landing, Outcome, Outcomes, Placement};
+use crate::{
+    is_whole, place, CardSays, ContentPath, Landing, Outcome, Outcomes, Placement, Unavailable,
+};
 use teddiebox_cloud::ETag;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,7 +218,7 @@ impl Transfer {
     /// is a previous download still being written.
     pub fn gave_up(&mut self) {
         self.outcomes
-            .report_if_silent(Outcome::Unreachable, self.requested);
+            .report_if_silent(Outcome::Failed(Unavailable::Unreachable), self.requested);
         if self.phase == Phase::Asking {
             self.phase = Phase::Idle;
         }
@@ -338,7 +340,8 @@ impl Transfer {
     /// but "reached and has nothing" would be wrong, and `Unreachable` makes
     /// the box try again next time.
     pub fn open_failed(&mut self) {
-        self.outcomes.report(Outcome::Unreachable, self.figure);
+        self.outcomes
+            .report(Outcome::Failed(Unavailable::Unreachable), self.figure);
         self.aborted = true;
         self.phase = Phase::Idle;
     }
@@ -348,7 +351,8 @@ impl Transfer {
     /// pipe is dropped rather than written, and the file is finished once the
     /// producer has ended.
     pub fn write_failed(&mut self) {
-        self.outcomes.report(Outcome::Unreachable, self.figure);
+        self.outcomes
+            .report(Outcome::Failed(Unavailable::Unreachable), self.figure);
         self.aborted = true;
         self.broken = true;
     }
@@ -374,7 +378,7 @@ impl Transfer {
             self.outcomes.report(Outcome::Completed, self.figure);
         } else if !self.aborted {
             self.outcomes
-                .report_if_silent(Outcome::Unreachable, self.figure);
+                .report_if_silent(Outcome::Failed(Unavailable::Unreachable), self.figure);
         }
         self.phase = Phase::Idle;
         self.aborted = false;
@@ -518,7 +522,7 @@ mod tests {
         // Then
         assert_eq!(
             transfer.take_outcome(),
-            Some((Outcome::Unreachable, FIGURE))
+            Some((Outcome::Failed(Unavailable::Unreachable), FIGURE))
         );
     }
 
@@ -573,7 +577,7 @@ mod tests {
         transfer.planned(nothing_cached());
 
         // When
-        transfer.ended(Some(Outcome::Unreachable));
+        transfer.ended(Some(Outcome::Failed(Unavailable::Unreachable)));
         let first = transfer.next(false);
         let second = transfer.next(false);
 
@@ -801,7 +805,7 @@ mod tests {
         assert!(matches!(finished, Some(Finished { whole: false, .. })));
         assert_eq!(
             transfer.take_outcome(),
-            Some((Outcome::Unreachable, FIGURE))
+            Some((Outcome::Failed(Unavailable::Unreachable), FIGURE))
         );
     }
 
@@ -810,13 +814,16 @@ mod tests {
         // Given
         let mut transfer = running(nothing_cached(), whole_file(Some(4_000)));
         transfer.sent(2_000);
-        transfer.ended(Some(Outcome::NoContent));
+        transfer.ended(Some(Outcome::Failed(Unavailable::NoContent)));
 
         // When
         transfer.finish(2_000);
 
         // Then
-        assert_eq!(transfer.take_outcome(), Some((Outcome::NoContent, FIGURE)));
+        assert_eq!(
+            transfer.take_outcome(),
+            Some((Outcome::Failed(Unavailable::NoContent), FIGURE))
+        );
     }
 
     #[test]
@@ -886,7 +893,7 @@ mod tests {
         assert_eq!(transfer.next(false), Work::Idle);
         assert_eq!(
             transfer.take_outcome(),
-            Some((Outcome::Unreachable, FIGURE))
+            Some((Outcome::Failed(Unavailable::Unreachable), FIGURE))
         );
     }
 
@@ -917,7 +924,7 @@ mod tests {
         assert!(transfer.should_stop());
         assert_eq!(
             transfer.take_outcome(),
-            Some((Outcome::Unreachable, FIGURE))
+            Some((Outcome::Failed(Unavailable::Unreachable), FIGURE))
         );
     }
 
@@ -928,11 +935,14 @@ mod tests {
         transfer.start(FIGURE);
 
         // When
-        let reported = transfer.could_not_connect(Outcome::Refused);
+        let reported = transfer.could_not_connect(Outcome::Failed(Unavailable::Refused));
 
         // Then
         assert!(reported);
-        assert_eq!(transfer.take_outcome(), Some((Outcome::Refused, FIGURE)));
+        assert_eq!(
+            transfer.take_outcome(),
+            Some((Outcome::Failed(Unavailable::Refused), FIGURE))
+        );
     }
 
     #[test]
@@ -941,7 +951,7 @@ mod tests {
         let mut transfer = running(nothing_cached(), whole_file(Some(4_000)));
 
         // When
-        let reported = transfer.could_not_connect(Outcome::Unreachable);
+        let reported = transfer.could_not_connect(Outcome::Failed(Unavailable::Unreachable));
 
         // Then
         assert!(!reported);
@@ -952,7 +962,7 @@ mod tests {
     fn with_unread_refusal() -> Transfer {
         let mut transfer = Transfer::new();
         transfer.start(FIGURE);
-        transfer.could_not_connect(Outcome::Refused);
+        transfer.could_not_connect(Outcome::Failed(Unavailable::Refused));
         transfer
     }
 
@@ -961,7 +971,7 @@ mod tests {
         // Given
         let mut transfer = running(nothing_cached(), whole_file(Some(4_000)));
         transfer.sent(4_000);
-        transfer.ended(Some(Outcome::Unreachable));
+        transfer.ended(Some(Outcome::Failed(Unavailable::Unreachable)));
 
         // When
         transfer.finish(4_000);
@@ -978,10 +988,13 @@ mod tests {
         transfer.planned(nothing_cached());
 
         // When
-        transfer.ended(Some(Outcome::NoContent));
+        transfer.ended(Some(Outcome::Failed(Unavailable::NoContent)));
 
         // Then
-        assert_eq!(transfer.take_outcome(), Some((Outcome::NoContent, FIGURE)));
+        assert_eq!(
+            transfer.take_outcome(),
+            Some((Outcome::Failed(Unavailable::NoContent), FIGURE))
+        );
     }
 
     #[test]
@@ -998,7 +1011,7 @@ mod tests {
         // Then
         assert_eq!(
             transfer.take_outcome(),
-            Some((Outcome::Unreachable, FIGURE))
+            Some((Outcome::Failed(Unavailable::Unreachable), FIGURE))
         );
     }
 
@@ -1016,7 +1029,7 @@ mod tests {
         // Then
         assert_eq!(
             transfer.take_outcome(),
-            Some((Outcome::Unreachable, FIGURE))
+            Some((Outcome::Failed(Unavailable::Unreachable), FIGURE))
         );
     }
 
@@ -1043,7 +1056,10 @@ mod tests {
         transfer.gave_up();
 
         // Then
-        assert_eq!(transfer.take_outcome(), Some((Outcome::Refused, FIGURE)));
+        assert_eq!(
+            transfer.take_outcome(),
+            Some((Outcome::Failed(Unavailable::Refused), FIGURE))
+        );
     }
 
     #[test]
@@ -1052,11 +1068,14 @@ mod tests {
         let mut transfer = with_unread_refusal();
 
         // When
-        let reported = transfer.could_not_connect(Outcome::Unreachable);
+        let reported = transfer.could_not_connect(Outcome::Failed(Unavailable::Unreachable));
 
         // Then
         assert!(!reported);
-        assert_eq!(transfer.take_outcome(), Some((Outcome::Refused, FIGURE)));
+        assert_eq!(
+            transfer.take_outcome(),
+            Some((Outcome::Failed(Unavailable::Refused), FIGURE))
+        );
     }
 
     #[test]
@@ -1070,7 +1089,7 @@ mod tests {
         // When
         transfer.ask(PATH);
         transfer.planned(nothing_cached());
-        transfer.ended(Some(Outcome::Unreachable));
+        transfer.ended(Some(Outcome::Failed(Unavailable::Unreachable)));
 
         // Then
         assert_eq!(transfer.next(false), Work::Discard);
@@ -1183,7 +1202,7 @@ mod tests {
         transfer.start(FIGURE);
         transfer.ask(PATH);
         transfer.planned(nothing_cached());
-        transfer.ended(Some(Outcome::NoContent));
+        transfer.ended(Some(Outcome::Failed(Unavailable::NoContent)));
         let first_work = transfer.next(false);
 
         // When
@@ -1195,7 +1214,7 @@ mod tests {
         assert_eq!(first_work, Work::Discard);
         assert_eq!(
             transfer.take_outcome(),
-            Some((Outcome::Unreachable, OTHER_FIGURE))
+            Some((Outcome::Failed(Unavailable::Unreachable), OTHER_FIGURE))
         );
     }
 }

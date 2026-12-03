@@ -9,7 +9,7 @@
 //! needs several readings that agree — an arrival, a departure by absence, and
 //! a departure because another figure replaced it.
 
-use crate::{Event, TagUid, Unavailable};
+use crate::{Event, TagUid};
 
 /// Consecutive readings of the same tag before it counts as arrived.
 ///
@@ -1139,9 +1139,7 @@ pub fn settle_fetch_outcome(
     use teddiebox_download::Outcome;
     answering.resolve(|tag| match outcome {
         Outcome::Completed => Event::ContentReady(tag),
-        Outcome::Unreachable => Event::ContentMissing(tag, Unavailable::Unreachable),
-        Outcome::NoContent => Event::ContentMissing(tag, Unavailable::NoContent),
-        Outcome::Refused => Event::ContentMissing(tag, Unavailable::Refused),
+        Outcome::Failed(why) => Event::ContentMissing(tag, why),
     })
 }
 
@@ -1290,6 +1288,7 @@ mod placed_tests {
 #[cfg(test)]
 mod settle_fetch_outcome_tests {
     use super::*;
+    use crate::Unavailable;
     use teddiebox_download::Outcome;
 
     const A: TagUid = TagUid([1, 2, 3, 4, 5, 6, 7, 8]);
@@ -1301,9 +1300,9 @@ mod settle_fetch_outcome_tests {
         // Given
         let outcomes = [
             Outcome::Completed,
-            Outcome::Unreachable,
-            Outcome::NoContent,
-            Outcome::Refused,
+            Outcome::Failed(Unavailable::Unreachable),
+            Outcome::Failed(Unavailable::NoContent),
+            Outcome::Failed(Unavailable::Refused),
         ];
 
         // When
@@ -1323,15 +1322,15 @@ mod settle_fetch_outcome_tests {
                     Settlement::ForTheFigure(Event::ContentReady(A))
                 ),
                 (
-                    Outcome::Unreachable,
+                    Outcome::Failed(Unavailable::Unreachable),
                     Settlement::ForTheFigure(Event::ContentMissing(A, Unavailable::Unreachable))
                 ),
                 (
-                    Outcome::NoContent,
+                    Outcome::Failed(Unavailable::NoContent),
                     Settlement::ForTheFigure(Event::ContentMissing(A, Unavailable::NoContent))
                 ),
                 (
-                    Outcome::Refused,
+                    Outcome::Failed(Unavailable::Refused),
                     Settlement::ForTheFigure(Event::ContentMissing(A, Unavailable::Refused))
                 ),
             ]

@@ -346,19 +346,6 @@ fn transfer<R>(f: impl FnOnce(&mut Transfer) -> R) -> R {
     critical_section::with(|cs| f(&mut TRANSFER.borrow_ref_mut(cs)))
 }
 
-/// The outcome that carries one of the reducer's reasons between the two
-/// tasks.
-///
-/// An exhaustive match, so a new [`Unavailable`] reason without an outcome
-/// here fails to compile instead of being reported as the wrong fault.
-const fn outcome_for(why: Unavailable) -> Outcome {
-    match why {
-        Unavailable::Unreachable => Outcome::Unreachable,
-        Unavailable::Refused => Outcome::Refused,
-        Unavailable::NoContent => Outcome::NoContent,
-    }
-}
-
 /// Records that a probe ended without learning anything.
 ///
 /// **A probe must always answer.** The reducer waits for the answer before
@@ -2461,7 +2448,7 @@ async fn fetch_story(
     // wants.
     let failure = match &outcome {
         Ok(_) | Err(tls::Error::Abandoned) => None,
-        Err(e) => Some(outcome_for(why_unavailable(e))),
+        Err(e) => Some(Outcome::Failed(why_unavailable(e))),
     };
     transfer(|t| t.ended(failure));
 
@@ -2586,7 +2573,7 @@ async fn serve_get(
     // reason: a wrong passphrase should not be announced as a network
     // fault.
     } else if transfer(|t| {
-        t.could_not_connect(outcome_for(gave_up.unwrap_or(Unavailable::Unreachable)))
+        t.could_not_connect(Outcome::Failed(gave_up.unwrap_or(Unavailable::Unreachable)))
     }) {
         esp_println::println!("teddiebox: net would not come up for it");
     }
