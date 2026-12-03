@@ -2,63 +2,21 @@
 //!
 //! A Toniebox card holds four sets of system sounds under `CONTENT/`, one per
 //! language, in directories `00000000` to `00000003`. Everything else under
-//! `CONTENT/` is a figure, one file per directory. The language is chosen at
-//! build time from `TEDDIEBOX_LANGUAGE` in `.envrc`.
+//! `CONTENT/` is a figure, one file per directory. `language` in `config.txt`
+//! chooses the set; see [`teddiebox_config::Language`].
 //!
 //! The file IDs were identified by listening to them; the Toniebox wiki's
 //! list is wrong in places.
 
-/// Which set of system sounds the box speaks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Language {
-    EnglishGb,
-    German,
-    EnglishUs,
-    French,
-}
+pub use teddiebox_config::Language;
 
-impl Language {
-    /// Reads the name used in `.envrc`.
-    ///
-    /// `const` so a wrong value fails the build instead of silently falling
-    /// back to a default language.
-    pub const fn from_name(name: &str) -> Option<Self> {
-        // `match` on strings is not const, so compare bytes.
-        const fn eq(a: &[u8], b: &[u8]) -> bool {
-            if a.len() != b.len() {
-                return false;
-            }
-            let mut i = 0;
-            while i < a.len() {
-                if a[i] != b[i] {
-                    return false;
-                }
-                i += 1;
-            }
-            true
-        }
-        let name = name.as_bytes();
-        if eq(name, b"de") {
-            Some(Self::German)
-        } else if eq(name, b"en-gb") {
-            Some(Self::EnglishGb)
-        } else if eq(name, b"en-us") {
-            Some(Self::EnglishUs)
-        } else if eq(name, b"fr") {
-            Some(Self::French)
-        } else {
-            None
-        }
-    }
-
-    /// The `CONTENT/` directory holding this language's sounds.
-    pub const fn content_directory(self) -> u32 {
-        match self {
-            Self::EnglishGb => 0x0000_0000,
-            Self::German => 0x0000_0001,
-            Self::EnglishUs => 0x0000_0002,
-            Self::French => 0x0000_0003,
-        }
+/// The `CONTENT/` directory holding this language's sounds.
+pub const fn content_directory(language: Language) -> u32 {
+    match language {
+        Language::EnglishGb => 0x0000_0000,
+        Language::German => 0x0000_0001,
+        Language::EnglishUs => 0x0000_0002,
+        Language::French => 0x0000_0003,
     }
 }
 
@@ -292,7 +250,7 @@ mod tests {
         ];
 
         // When
-        let directories = languages.map(|language| (language, language.content_directory()));
+        let directories = languages.map(|language| (language, content_directory(language)));
 
         // Then
         assert_eq!(
@@ -304,39 +262,6 @@ mod tests {
                 (Language::French, 0x0000_0003),
             ]
         );
-    }
-
-    #[test]
-    fn the_envrc_names_map_to_languages() {
-        // Given
-        let names = ["de", "en-gb", "en-us", "fr"];
-
-        // When
-        let languages = names.map(|name| (name, Language::from_name(name)));
-
-        // Then
-        assert_eq!(
-            languages,
-            [
-                ("de", Some(Language::German)),
-                ("en-gb", Some(Language::EnglishGb)),
-                ("en-us", Some(Language::EnglishUs)),
-                ("fr", Some(Language::French)),
-            ]
-        );
-    }
-
-    /// A mistyped language must be refused, not replaced with a default.
-    #[test]
-    fn an_unknown_language_is_refused_rather_than_defaulted() {
-        // Given
-        let names = ["german", "DE", ""];
-
-        // When
-        let languages = names.map(Language::from_name);
-
-        // Then
-        assert_eq!(languages, [None; 3]);
     }
 
     #[test]

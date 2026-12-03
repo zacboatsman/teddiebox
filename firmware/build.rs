@@ -1,13 +1,12 @@
 //! Tells cargo which environment variables the build depends on, and sets
 //! the version the box compares with the update manifest.
 //!
-//! `TEDDIEBOX_LANGUAGE` and `TEDDIEBOX_SLIX_PASSWORD` are compiled in with
-//! `option_env!`. Without the `rerun-if-env-changed` lines, changing one in
-//! `.envrc.local` would not rebuild, and the box would keep the old value.
+//! `TEDDIEBOX_SLIX_PASSWORD` is compiled in with `option_env!`. Without the
+//! `rerun-if-env-changed` line, changing it in `.envrc.local` would not
+//! rebuild, and the box would keep the old value.
 use std::process::Command;
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=TEDDIEBOX_LANGUAGE");
     println!("cargo:rerun-if-env-changed=TEDDIEBOX_SLIX_PASSWORD");
     println!("cargo:rerun-if-env-changed=TEDDIEBOX_RELEASE");
 

@@ -86,6 +86,8 @@ pub struct Config {
     pub tilt_and_tap: Option<bool>,
     /// Which side's slap skips forward. `None` when the card sets none.
     pub tap_forward: Option<TapForward>,
+    /// Which system sounds the box speaks. `None` when the card sets none.
+    pub language: Option<Language>,
 }
 
 /// The side of the box whose slap skips forward; the other skips back.
@@ -103,6 +105,30 @@ pub enum LedBrightness {
     On,
     Dimmed,
     Off,
+}
+
+/// Which of the card's four sets of system sounds the box speaks: stock's
+/// language setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Language {
+    EnglishGb,
+    #[default]
+    German,
+    EnglishUs,
+    French,
+}
+
+impl Language {
+    /// Reads the name `config.txt` uses.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "de" => Some(Self::German),
+            "en-gb" => Some(Self::EnglishGb),
+            "en-us" => Some(Self::EnglishUs),
+            "fr" => Some(Self::French),
+            _ => None,
+        }
+    }
 }
 
 /// How the box joins its network.
@@ -284,6 +310,7 @@ impl Settings {
                 led_brightness: None,
                 tilt_and_tap: None,
                 tap_forward: None,
+                language: None,
             },
             overridden: Overridden {
                 ssid: false,
@@ -447,6 +474,7 @@ impl Overridden {
             led_brightness: card.led_brightness,
             tilt_and_tap: card.tilt_and_tap,
             tap_forward: card.tap_forward,
+            language: card.language,
         }
     }
 }
@@ -496,6 +524,7 @@ struct Fields {
     led_brightness: Option<LedBrightness>,
     tilt_and_tap: Option<bool>,
     tap_forward: Option<TapForward>,
+    language: Option<Language>,
 }
 
 impl Default for Fields {
@@ -512,6 +541,7 @@ impl Default for Fields {
             led_brightness: None,
             tilt_and_tap: None,
             tap_forward: None,
+            language: None,
         }
     }
 }
@@ -581,6 +611,11 @@ impl Fields {
                     _ => return Err(ConfigError::MalformedValue),
                 });
             }
+            "language" => {
+                self.language = Some(
+                    Language::from_name(strip_comment(value)).ok_or(ConfigError::MalformedValue)?,
+                );
+            }
             _ => {}
         }
         Ok(())
@@ -609,6 +644,7 @@ impl Fields {
             led_brightness: self.led_brightness,
             tilt_and_tap: self.tilt_and_tap,
             tap_forward: self.tap_forward,
+            language: self.language,
         })
     }
 }
@@ -1345,6 +1381,31 @@ mod tests {
     }
 
     #[test]
+    fn the_language_is_read_when_the_card_sets_it() {
+        // Given
+        let text = "ssid = A\nserver = s:1\nlanguage = fr # Français\n";
+
+        // When
+        let c = Config::parse(text).unwrap();
+
+        // Then
+        assert_eq!(c.language, Some(Language::French));
+    }
+
+    /// A misspelt language is reported, not replaced with German.
+    #[test]
+    fn an_unknown_language_on_the_card_is_refused() {
+        // Given
+        let text = "ssid = A\nserver = s:1\nlanguage = english\n";
+
+        // When
+        let parsed = Config::parse(text);
+
+        // Then
+        assert_eq!(parsed.err(), Some(ConfigError::MalformedValue));
+    }
+
+    #[test]
     fn a_tap_forward_other_than_left_or_right_is_refused() {
         // Given
         let text = "ssid = A\nserver = s:1\ntap_forward = both\n";
@@ -1632,5 +1693,50 @@ mod tests {
 
         // Then
         assert_eq!(split, Ok(("teddycloud.local", 443)));
+    }
+
+    #[test]
+    fn the_config_names_map_to_languages() {
+        // Given
+        let names = ["de", "en-gb", "en-us", "fr"];
+
+        // When
+        let languages = names.map(|name| (name, Language::from_name(name)));
+
+        // Then
+        assert_eq!(
+            languages,
+            [
+                ("de", Some(Language::German)),
+                ("en-gb", Some(Language::EnglishGb)),
+                ("en-us", Some(Language::EnglishUs)),
+                ("fr", Some(Language::French)),
+            ]
+        );
+    }
+
+    /// A mistyped language must be refused, not replaced with a default.
+    #[test]
+    fn a_card_without_a_language_speaks_german() {
+        // Given
+        let text = "ssid = A\nserver = s:1\n";
+
+        // When
+        let language = Config::parse(text).unwrap().language.unwrap_or_default();
+
+        // Then
+        assert_eq!(language, Language::German);
+    }
+
+    #[test]
+    fn an_unknown_language_is_refused_rather_than_defaulted() {
+        // Given
+        let names = ["german", "DE", ""];
+
+        // When
+        let languages = names.map(Language::from_name);
+
+        // Then
+        assert_eq!(languages, [None; 3]);
     }
 }
