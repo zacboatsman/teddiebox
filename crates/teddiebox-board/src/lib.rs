@@ -269,9 +269,7 @@ pub fn slap_side(samples: &[[i16; 3]]) -> Option<Side> {
 /// below −301 and Z at or below −351 is to the right. `None` for anything
 /// else, and for no samples.
 pub fn tilt(samples: &[[i16; 3]]) -> Option<Side> {
-    let n = i32::try_from(samples.len()).ok().filter(|&n| n > 0)?;
-    let mean = |axis: usize| -> i32 { samples.iter().map(|s| i32::from(s[axis])).sum::<i32>() / n };
-    let (x, y, z) = (mean(0), mean(1), mean(2));
+    let [x, y, z] = mean(samples)?;
     if !(-899..=-201).contains(&x) {
         return None;
     }
@@ -284,9 +282,58 @@ pub fn tilt(samples: &[[i16; 3]]) -> Option<Side> {
     }
 }
 
+/// Whether the box is upside down, given whether it was and the accelerometer's
+/// samples in milligees, by stock firmware's rule: it turns over once X
+/// averages +601 or more, and back once X averages −601 or less. Between the
+/// two it stays as it was, so a box on its side does not flicker. Unchanged for
+/// no samples.
+pub fn upside_down(was: bool, samples: &[[i16; 3]]) -> bool {
+    match mean(samples) {
+        Some([x, _, _]) if was => x > -601,
+        Some([x, _, _]) => x >= 601,
+        None => was,
+    }
+}
+
+/// Each axis averaged over the samples, as stock firmware averages them;
+/// `None` for no samples.
+fn mean(samples: &[[i16; 3]]) -> Option<[i32; 3]> {
+    let n = i32::try_from(samples.len()).ok().filter(|&n| n > 0)?;
+    Some(core::array::from_fn(|axis| {
+        samples.iter().map(|s| i32::from(s[axis])).sum::<i32>() / n
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stock's thresholds: over at +601, back at −601.
+    #[test]
+    fn the_box_turns_over_at_plus_601_and_back_at_minus_601() {
+        // Given
+        let x = [600, 601, -600, -601];
+
+        // When
+        let upright = x.map(|x| upside_down(false, &held([x, 0, 0])));
+        let over = x.map(|x| upside_down(true, &held([x, 0, 0])));
+
+        // Then
+        assert_eq!(upright, [false, true, false, false]);
+        assert_eq!(over, [true, true, true, false]);
+    }
+
+    #[test]
+    fn no_samples_leave_the_box_as_it_was() {
+        // Given
+        let samples: [[i16; 3]; 0] = [];
+
+        // When
+        let states = [upside_down(false, &samples), upside_down(true, &samples)];
+
+        // Then
+        assert_eq!(states, [false, true]);
+    }
 
     /// Gravity's share of each axis, as a box held still reads it.
     fn held(at: [i16; 3]) -> [[i16; 3]; 8] {

@@ -33,6 +33,8 @@ pub(crate) struct Motion<'a> {
     /// Set once a failed tilt read is reported, so a failing chip does not
     /// print every second.
     tilt_failed: bool,
+    /// Whether the box was upside down at the last read.
+    upside_down: bool,
 }
 
 /// The two parts stock firmware supports.
@@ -58,6 +60,7 @@ impl<'a> Motion<'a> {
             last_slap: None,
             since_tilt: 0,
             tilt_failed: false,
+            upside_down: false,
         })
     }
 
@@ -122,8 +125,9 @@ impl<'a> Motion<'a> {
         }
     }
 
-    /// Tells the reducer which way the box leans, if it does, from the
-    /// samples in the FIFO, as stock firmware does.
+    /// Tells the reducer which way the box leans, if it does, and when it turns
+    /// upside down or back, from the samples in the FIFO, as stock firmware
+    /// does. A change the queue had no room for is sent again at the next read.
     ///
     /// Not while a slap waits: its side is read from the FIFO after it, and
     /// emptying the FIFO now would leave too few samples.
@@ -140,6 +144,14 @@ impl<'a> Motion<'a> {
             return;
         };
         self.tilt_failed = false;
+        let upside_down = board::upside_down(self.upside_down, &samples[..n]);
+        if upside_down != self.upside_down
+            && inputs::INPUT_EVENTS
+                .try_send(Event::UpsideDown(upside_down))
+                .is_ok()
+        {
+            self.upside_down = upside_down;
+        }
         let Some(side) = board::tilt(&samples[..n]) else {
             return;
         };

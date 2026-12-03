@@ -853,6 +853,18 @@ impl Mounted {
         outcome
     }
 
+    /// Deletes the config file, for a factory reset. One that is not there is
+    /// already gone.
+    pub fn delete_config(&self) -> Result<(), &'static str> {
+        match self
+            .volumes
+            .delete_entry_in_dir(self.root, teddiebox_config::FILENAME)
+        {
+            Ok(()) | Err(embedded_sdmmc::Error::NotFound) => Ok(()),
+            Err(_) => Err("the config file would not delete"),
+        }
+    }
+
     /// Replaces the crash report, `CRASH.TXT` in the card's root, with
     /// `text`. Only the last crash is kept.
     pub fn write_crash_report(&self, text: &[u8]) -> Result<(), &'static str> {

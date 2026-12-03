@@ -15,6 +15,11 @@ pub struct CardIndex<'a> {
 }
 
 impl<'a> CardIndex<'a> {
+    /// The card the index reads.
+    pub fn card(&self) -> &'a storage::Mounted {
+        self.card
+    }
+
     pub fn new(card: &'a storage::Mounted) -> Self {
         Self { card }
     }

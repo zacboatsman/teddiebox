@@ -5,6 +5,7 @@ pub mod checksum;
 pub mod crash;
 pub mod cue;
 pub mod cushion;
+pub mod gesture;
 pub mod i2c;
 pub mod input;
 pub mod known_figures;
@@ -38,6 +39,7 @@ pub use volume::{db_for, VolumeLimit, VolumeModel, START as START_VOLUME};
 /// treats as different types.
 pub use heapless;
 
+use gesture::{Gesture, Holds};
 use heapless::Vec;
 use teddiebox_config::{Config, TapForward};
 
@@ -95,6 +97,9 @@ pub enum Event {
     /// socket has no switch the ESP32 can read, and no codec interrupt pin for
     /// it is known to work on this board.
     Headphones(bool, Millis),
+    /// The box turned upside down, or back. From the accelerometer, as stock
+    /// firmware decides it.
+    UpsideDown(bool),
 }
 
 /// Everything the firmware may be asked to do.
@@ -148,6 +153,14 @@ pub enum Action {
     /// Play a short sound about a press, over whatever is playing.
     PlayCue(cue::Cue),
     PowerOff(PowerOffReason),
+    /// Restart into the setup portal.
+    EnterSetup,
+    /// Join the network now and check for what is new.
+    ConnectNow,
+    /// Put the box's own settings back to their defaults.
+    ResetSettings,
+    /// Forget everything about the network and start setup afresh.
+    FactoryReset,
 }
 
 impl Action {
@@ -190,9 +203,12 @@ pub struct Core {
     /// have been on the charger all along.
     charger_seen: bool,
     ear_down: [Option<Millis>; 2],
-    /// Set when a hold has already skipped a chapter, so the release that
-    /// follows does nothing.
+    /// Set when a hold has already skipped a chapter or given a gesture, so
+    /// the release that follows does nothing.
     ear_spent: [bool; 2],
+    /// The gestures this press has given; see [`gesture`].
+    holds: Holds,
+    upside_down: bool,
     led: LedState,
     last_activity: Millis,
     last_tick: Millis,
@@ -267,6 +283,8 @@ impl Core {
             charger_seen: false,
             ear_down: [None, None],
             ear_spent: [false, false],
+            holds: Holds::new(),
+            upside_down: false,
             ears_skip: true,
             led: LedState::Booting,
             last_activity: 0,
@@ -391,7 +409,8 @@ impl Core {
             | Event::PlaybackEnded
             | Event::Battery { .. }
             | Event::Charger(_)
-            | Event::VolumeLimits { .. } => self.last_tick,
+            | Event::VolumeLimits { .. }
+            | Event::UpsideDown(_) => self.last_tick,
         }
     }
 
@@ -414,7 +433,11 @@ impl Core {
             | Event::PlaybackEnded
             // Somebody plugged or unplugged something, so this is activity.
             | Event::Headphones(..) => self.last_activity = at,
-            Event::Battery { .. } | Event::Charger(_) | Event::VolumeLimits { .. } => {}
+            // Turning the box over is not activity: it may roll in a bag.
+            Event::Battery { .. }
+            | Event::Charger(_)
+            | Event::VolumeLimits { .. }
+            | Event::UpsideDown(_) => {}
         }
     }
 
@@ -441,7 +464,12 @@ impl Core {
                     self.asked_to_park = true;
                     let _ = actions.push(Action::PowerOff(PowerOffReason::Idle));
                 }
+                if let Some(gesture) = self.holds.check(self.ear_down, now, self.upside_down) {
+                    self.handle_gesture(gesture, actions);
+                }
             }
+
+            Event::UpsideDown(upside_down) => self.upside_down = upside_down,
 
             Event::EarDown(ear, at) => self.handle_ear_down(ear, at),
             // A hold skips a chapter while the ear is still down. Only one
@@ -486,13 +514,37 @@ impl Core {
     fn handle_ear_down(&mut self, ear: Ear, at: Millis) {
         self.ear_down[ear as usize] = Some(at);
         self.ear_spent[ear as usize] = false;
+        self.holds.pressed(ear as usize);
+    }
+
+    /// As stock firmware acts on them. Holding one ear connects now only while
+    /// nothing plays, as on stock. The ears the gesture used change no volume
+    /// when let go.
+    fn handle_gesture(&mut self, gesture: Gesture, actions: &mut Actions) {
+        let action = match gesture {
+            Gesture::OneEar if self.playback.kind() == PlaybackKind::Playing => return,
+            Gesture::OneEar => Action::ConnectNow,
+            Gesture::BothEars => Action::EnterSetup,
+            Gesture::BothEarsUpsideDown if self.charging => Action::FactoryReset,
+            Gesture::BothEarsUpsideDown => Action::ResetSettings,
+        };
+        for (spent, down) in self.ear_spent.iter_mut().zip(self.ear_down) {
+            *spent |= down.is_some();
+        }
+        let _ = actions.push(action);
     }
 
     /// Returns `false` if skipping is off, or the ear was already released or
     /// already used — nothing changed, so the caller should not refresh the
     /// LED either.
+    ///
+    /// Both ears held is the start of a gesture, not two skips.
     fn handle_ear_held(&mut self, ear: Ear, at: Millis, actions: &mut Actions) -> bool {
-        if !self.ears_skip || self.ear_down[ear as usize].is_none() || self.ear_spent[ear as usize]
+        let both = self.ear_down.iter().all(Option::is_some);
+        if !self.ears_skip
+            || both
+            || self.ear_down[ear as usize].is_none()
+            || self.ear_spent[ear as usize]
         {
             return false;
         }
@@ -1090,6 +1142,103 @@ mod tests {
 
         // Then
         assert!(contains(&actions, Action::RestartChapter), "{actions:?}");
+    }
+
+    /// Holds an ear from `at` and ticks at `tick`.
+    fn held_until(c: &mut Core, ears: &[Ear], at: Millis, tick: Millis) -> Actions {
+        for &ear in ears {
+            c.handle(Event::EarDown(ear, at), &Index);
+        }
+        c.handle(Event::Tick(tick), &Index)
+    }
+
+    /// Stock's "connect now".
+    #[test]
+    fn one_ear_held_for_3_s_while_idle_connects_now() {
+        // Given
+        let mut c = core();
+
+        // When
+        let actions = held_until(&mut c, &[Ear::Smaller], 1_000, 4_100);
+
+        // Then
+        assert!(contains(&actions, Action::ConnectNow), "{actions:?}");
+    }
+
+    #[test]
+    fn one_ear_held_while_a_story_plays_does_not_connect() {
+        // Given
+        let mut c = playing();
+
+        // When
+        let actions = held_until(&mut c, &[Ear::Smaller], 1_000, 4_100);
+
+        // Then
+        assert!(!contains(&actions, Action::ConnectNow), "{actions:?}");
+    }
+
+    #[test]
+    fn both_ears_held_for_5_s_enter_setup() {
+        // Given
+        let mut c = core();
+
+        // When
+        let actions = held_until(&mut c, &[Ear::Larger, Ear::Smaller], 1_000, 6_100);
+
+        // Then
+        assert!(contains(&actions, Action::EnterSetup), "{actions:?}");
+    }
+
+    /// Stock: on the battery, the settings; on the charger, everything.
+    #[test]
+    fn both_ears_held_upside_down_for_10_s_reset() {
+        // Given
+        let (mut on_battery, mut on_charger) = (core(), core());
+        on_charger.handle(Event::Charger(true), &Index);
+        for c in [&mut on_battery, &mut on_charger] {
+            c.handle(Event::UpsideDown(true), &Index);
+        }
+
+        // When
+        let battery = held_until(&mut on_battery, &[Ear::Larger, Ear::Smaller], 0, 10_100);
+        let charger = held_until(&mut on_charger, &[Ear::Larger, Ear::Smaller], 0, 10_100);
+
+        // Then
+        assert!(contains(&battery, Action::ResetSettings), "{battery:?}");
+        assert!(contains(&charger, Action::FactoryReset), "{charger:?}");
+    }
+
+    #[test]
+    fn an_ear_let_go_after_a_gesture_changes_no_volume() {
+        // Given
+        let mut c = core();
+        held_until(&mut c, &[Ear::Larger], 1_000, 4_100);
+
+        // When
+        let actions = c.handle(Event::EarUp(Ear::Larger, 4_200), &Index);
+
+        // Then
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::SetVolume { .. })),
+            "{actions:?}"
+        );
+    }
+
+    /// Holding both is the start of a gesture, not two skips.
+    #[test]
+    fn both_ears_held_skip_no_chapter() {
+        // Given
+        let mut c = playing();
+        c.handle(Event::EarDown(Ear::Larger, 1_000), &Index);
+        c.handle(Event::EarDown(Ear::Smaller, 1_100), &Index);
+
+        // When
+        let actions = c.handle(Event::EarHeld(Ear::Larger, 1_600), &Index);
+
+        // Then
+        assert!(!contains(&actions, Action::NextTrack), "{actions:?}");
     }
 
     #[test]
