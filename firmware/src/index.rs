@@ -51,15 +51,6 @@ impl<'a> CardIndex<'a> {
             .write_position(stock, path.directory, path.file, &out[..len])
     }
 
-    /// What the card's sidecar promises this story's whole length is.
-    ///
-    /// `None` for stock content, a story not on the card, or an unreadable
-    /// sidecar: in each case there is no length to compare with the server.
-    pub fn sidecar(&self, tag: TagUid) -> Option<Sidecar> {
-        let path = content_path(tag.0);
-        self.cached(path.directory, path.file).sidecar
-    }
-
     fn cached(&self, directory: u32, file: u32) -> Cached {
         let mut buffer = [0u8; MAX_SIDECAR];
         // A sidecar that is not valid UTF-8 cannot be trusted, and is
@@ -100,27 +91,6 @@ impl ContentIndex for CardIndex<'_> {
         }
 
         available
-    }
-
-    /// Whether this figure's story should be checked against the server
-    /// before it plays.
-    ///
-    /// No check is needed for:
-    /// - **Stock content**: a file under `CONTENT/` has no sidecar and was
-    ///   never downloaded.
-    /// - **An incomplete download**: it goes to the network anyway.
-    /// - **A figure already checked since boot**: Wi-Fi uses the most battery,
-    ///   and one boot is roughly one play session, since the box switches off
-    ///   after five idle minutes.
-    fn wants_revalidation(&self, tag: TagUid) -> bool {
-        let path = content_path(tag.0);
-        if self.on_stock_card(path.directory, path.file) {
-            return false;
-        }
-        if crate::already_asked(tag) {
-            return false;
-        }
-        playable_now(false, &self.cached(path.directory, path.file))
     }
 
     /// Where this story should resume: the position held in RAM if there is

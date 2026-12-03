@@ -145,7 +145,7 @@ teddiebox uses the light as follows:
 | colour | meaning |
 |---|---|
 | green | idle or playing |
-| blue | waiting on the server: fetching a story, or checking that the cached one is current |
+| blue | fetching a story |
 | orange | battery low |
 | red | fault, or battery about to run out |
 | cyan | idle and charging |

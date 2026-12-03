@@ -246,13 +246,6 @@ pub enum Command {
     ///
     /// Manual only. See [`Command::AutoSleep`] for the automatic path.
     Sleep,
-    /// Forget which figures have been asked about, so the next placement asks
-    /// the server again.
-    ///
-    /// Each figure is checked once per boot, because using Wi-Fi costs
-    /// battery. After replacing a file on the server, this makes the box ask
-    /// again without a power cycle.
-    Revalidate,
     /// Whether the box may end a session in deep sleep rather than parking.
     ///
     /// Off at boot and reset on every restart, like [`Command::StayAwake`].
@@ -352,7 +345,6 @@ impl CommandWatch {
                     b"plate off" => Some(Command::Plate(false)),
                     b"pcmcrc on" => Some(Command::PcmCrc(true)),
                     b"pcmcrc off" => Some(Command::PcmCrc(false)),
-                    b"reval" => Some(Command::Revalidate),
                     b"sleep" => Some(Command::Sleep),
                     b"autosleep on" => Some(Command::AutoSleep(true)),
                     b"autosleep off" => Some(Command::AutoSleep(false)),
@@ -1896,18 +1888,6 @@ mod tests {
 
     /// After replacing a file on the server, this makes the box ask again
     /// without a power cycle.
-    #[test]
-    fn the_box_can_be_told_to_ask_the_server_again() {
-        // Given
-        let mut watch = CommandWatch::new();
-
-        // When
-        let parsed = feed_all(&mut watch, b"reval\r");
-
-        // Then
-        assert_eq!(parsed, Some(Command::Revalidate));
-    }
-
     #[test]
     fn the_playback_checksum_can_be_switched_from_the_console() {
         // Given

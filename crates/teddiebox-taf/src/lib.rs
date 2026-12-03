@@ -8,7 +8,7 @@ mod source;
 mod test_pages;
 mod varint;
 
-pub use header::TonieHeader;
+pub use header::{audio_id, TonieHeader, AUDIO_ID_PREFIX};
 pub use reader::{TafReader, MAX_PACKET};
 
 // Only `reader::TafReader` should walk packets: `PacketCursor::next` reports a

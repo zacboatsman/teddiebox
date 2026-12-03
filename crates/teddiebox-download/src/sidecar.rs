@@ -24,7 +24,7 @@ pub const MAX_SIDECAR: usize = 128;
 /// = 111 bytes.
 #[allow(clippy::int_plus_one)]
 const _: () = assert!(
-    MAX_SIDECAR >= 9 + 10 + 1 + 7 + teddiebox_cloud::MAX_ETAG + 1 + 8 + 10 + 1,
+    MAX_SIDECAR >= 9 + 10 + 1 + 7 + teddiebox_cloud::MAX_ETAG + 1 + 8 + 10 + 1 + 12,
     "MAX_SIDECAR must hold the longest possible sidecar render"
 );
 
@@ -38,6 +38,9 @@ pub struct Sidecar {
     /// higher; see [`crate::Survey`]. Absent from a sidecar written before
     /// the box kept the order.
     pub order: Option<u32>,
+    /// teddyCloud's freshness check said the server has a newer story, so
+    /// the next placement fetches it again.
+    pub stale: bool,
 }
 
 impl Sidecar {
@@ -52,6 +55,9 @@ impl Sidecar {
         if let Some(order) = self.order {
             let _ = writeln!(out, "order = {order}");
         }
+        if self.stale {
+            let _ = writeln!(out, "stale = yes");
+        }
         out
     }
 
@@ -59,6 +65,7 @@ impl Sidecar {
         let mut length = None;
         let mut etag = None;
         let mut order = None;
+        let mut stale = false;
 
         for raw in text.lines() {
             // Split on the first '=' only: an ETag may contain more. A line
@@ -80,6 +87,7 @@ impl Sidecar {
                 // Unreadable is no order: the download then counts as the
                 // oldest, which only makes it go a little sooner.
                 "order" => order = value.trim().parse().ok(),
+                "stale" => stale = value.trim() == "yes",
                 // Ignore unknown keys, so newer firmware's files still work.
                 _ => {}
             }
@@ -89,6 +97,7 @@ impl Sidecar {
             length: length.ok_or(DownloadError::MalformedSidecar)?,
             etag,
             order,
+            stale,
         })
     }
 }
@@ -99,6 +108,23 @@ mod tests {
     use teddiebox_cloud::{ETag, MAX_ETAG};
 
     #[test]
+    fn a_stale_mark_survives_the_trip_through_the_card() {
+        // Given
+        let original = Sidecar {
+            length: 1_000,
+            etag: None,
+            order: Some(3),
+            stale: true,
+        };
+
+        // When
+        let back = Sidecar::parse(&original.render());
+
+        // Then
+        assert_eq!(back, Ok(original));
+    }
+
+    #[test]
     fn a_rendered_sidecar_parses_back_to_what_it_held() {
         // Given
         let etag = ETag::try_from("\"v1\"").unwrap();
@@ -106,6 +132,7 @@ mod tests {
             length: 27841285,
             etag: Some(etag),
             order: None,
+            stale: false,
         };
         let text = original.render();
 
@@ -126,6 +153,7 @@ mod tests {
             length: 27841285,
             etag: Some(etag),
             order: None,
+            stale: false,
         };
 
         // When
@@ -143,6 +171,7 @@ mod tests {
             length: 12,
             etag: None,
             order: Some(7),
+            stale: false,
         };
 
         // When
@@ -173,6 +202,7 @@ mod tests {
             length: 12,
             etag: None,
             order: None,
+            stale: false,
         };
 
         // When
@@ -255,6 +285,7 @@ mod tests {
             length: u32::MAX,
             etag: Some(etag),
             order: None,
+            stale: false,
         };
 
         // When

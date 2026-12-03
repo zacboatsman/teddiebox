@@ -2,16 +2,16 @@
 
 //! Client for a LAN-local teddyCloud server.
 
+pub mod freshness;
 pub mod request;
 pub mod response;
 pub mod stream;
 
 pub use request::{
-    build_content_request, build_length_probe, build_path_request, parse_etag, ContentRequest,
-    ETag, MAX_ETAG,
+    build_content_request, build_path_request, parse_etag, ContentRequest, ETag, MAX_ETAG,
 };
 pub use response::{parse_head, ContentRange, ResponseHead};
-pub use stream::{begin, begin_prepared, probe_length, Begun, Body, Probed};
+pub use stream::{begin, begin_prepared, Begun, Body};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloudError {

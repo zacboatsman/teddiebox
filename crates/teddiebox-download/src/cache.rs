@@ -32,6 +32,10 @@ pub fn decide(cached: &Cached) -> Decision {
     let (Some(sidecar), Some(on_card)) = (&cached.sidecar, cached.length_on_card) else {
         return Decision::Fetch;
     };
+    // The server has a newer story: start it again from the beginning.
+    if sidecar.stale {
+        return Decision::Fetch;
+    }
 
     match on_card.cmp(&sidecar.length) {
         core::cmp::Ordering::Equal => Decision::Play,
@@ -123,41 +127,32 @@ pub fn place(landing: &Landing) -> Placement {
     }
 }
 
-/// Whether a complete cached file still matches what the server holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Freshness {
-    /// Same length. What is on the card stands.
-    Fresh,
-    /// A different length. The cached file is not what the server has.
-    Stale,
-    /// The server said nothing about length, so nothing follows.
-    Unknown,
-}
-
-/// Compares a complete cached file against what the server currently reports.
-///
-/// **This is a weak check.** teddyCloud sends **no `ETag`**, `Last-Modified`
-/// or `Cache-Control` on its content routes, so the only thing to compare is
-/// the length. A change that keeps the same length is not detected. For
-/// story audio, which rarely changes, that is acceptable.
-///
-/// **No answer keeps the file.** Without a length from the server there is no
-/// reason to throw away a good file.
-///
-/// This does not fetch anything; the caller decides whether to ask the
-/// server.
-pub fn revalidate(sidecar: &Sidecar, server_length: Option<u32>) -> Freshness {
-    match server_length {
-        None => Freshness::Unknown,
-        Some(length) if length == sidecar.length => Freshness::Fresh,
-        Some(_) => Freshness::Stale,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use teddiebox_cloud::ETag;
+
+    /// teddyCloud's freshness check marked it: fetched again from the start,
+    /// although it is whole.
+    #[test]
+    fn a_stale_story_is_fetched_from_the_start() {
+        // Given
+        let cached = Cached {
+            sidecar: Some(Sidecar {
+                length: 1_000,
+                etag: None,
+                order: None,
+                stale: true,
+            }),
+            length_on_card: Some(1_000),
+        };
+
+        // When
+        let decision = decide(&cached);
+
+        // Then
+        assert_eq!(decision, Decision::Fetch);
+    }
 
     /// A download that stops early still leaves a file on the card; only a
     /// file that reached the server's length is whole.
@@ -367,6 +362,7 @@ mod tests {
             length,
             etag: ETag::try_from("\"v1\"").ok(),
             order: None,
+            stale: false,
         }
     }
 
@@ -502,6 +498,7 @@ mod tests {
             length: 4096,
             etag: None,
             order: None,
+            stale: false,
         };
         let cached = Cached {
             sidecar: Some(sidecar),
@@ -519,60 +516,5 @@ mod tests {
                 etag: None,
             }
         );
-    }
-
-    /// The server's file still has the length in the sidecar, so the card's
-    /// copy is kept.
-    #[test]
-    fn a_file_the_length_the_server_still_reports_is_fresh() {
-        // Given
-        let on_card = sidecar(60975);
-
-        // When
-        let freshness = revalidate(&on_card, Some(60975));
-
-        // Then
-        assert_eq!(freshness, Freshness::Fresh);
-    }
-
-    /// A different length is the only sign of a change teddyCloud gives.
-    #[test]
-    fn a_different_length_means_the_cached_file_is_stale() {
-        // Given
-        let on_card = sidecar(60975);
-
-        // When
-        let longer = revalidate(&on_card, Some(61000));
-        let shorter = revalidate(&on_card, Some(1));
-
-        // Then
-        assert_eq!(longer, Freshness::Stale);
-        assert_eq!(shorter, Freshness::Stale);
-    }
-
-    /// No length from the server is not a reason to throw the file away.
-    #[test]
-    fn a_server_that_gives_no_length_leaves_the_cached_file_alone() {
-        // Given
-        let on_card = sidecar(60975);
-
-        // When
-        let freshness = revalidate(&on_card, None);
-
-        // Then
-        assert_eq!(freshness, Freshness::Unknown);
-    }
-
-    /// A known weakness: a change that keeps the length is not detected.
-    #[test]
-    fn a_same_length_change_is_not_detectable() {
-        // Given
-        let before = sidecar(60975);
-
-        // When
-        let freshness = revalidate(&before, Some(60975));
-
-        // Then
-        assert_eq!(freshness, Freshness::Fresh);
     }
 }

@@ -22,7 +22,7 @@ use esp_hal::peripherals::{AES, RSA, SHA};
 use mbedtls_rs::sys::hook::backend::esp::{EspAccel, EspAccelQueue, EspHooksGuard};
 use mbedtls_rs::{Certificate, Session, SessionError, Tls};
 use static_cell::StaticCell;
-use teddiebox_cloud::stream::{self, Begun, Body, Probed};
+use teddiebox_cloud::stream::{self, Begun, Body};
 use teddiebox_cloud::{CloudError, ContentRequest, ETag};
 use teddiebox_core::checksum::Crc32;
 use teddiebox_download::Continue;
@@ -497,51 +497,6 @@ pub async fn prime(client: &Client, stack: &Stack<'_>, server: &str) -> Result<(
     Ok(())
 }
 
-/// Asks how long a figure's story is on the server now, and downloads none of
-/// it.
-///
-/// Uses the same request builder as a download, so both ask for the same
-/// file.
-pub async fn length(
-    client: &Client,
-    stack: &Stack<'_>,
-    wanted: &Wanted<'_>,
-) -> Result<Probed, Error> {
-    let Wanted {
-        server,
-        ruid,
-        token,
-        ..
-    } = *wanted;
-    let mut name = [0u8; MAX_NAME];
-    let (_host, address, port) = resolve(stack, server, &mut name).await?;
-
-    let mut rx = [0u8; TCP_BUFFER];
-    let mut tx = [0u8; TCP_BUFFER];
-    let mut socket = connect(stack, address, port, &mut rx, &mut tx).await?;
-    socket.set_timeout(Some(IDLE_TIMEOUT));
-
-    let mut session = client.session(socket, true).map_err(Error::Handshake)?;
-    handshake(client, &mut session).await?;
-
-    let mut uid = ruid;
-    uid.reverse();
-    let request = ContentRequest {
-        uid,
-        etag: None,
-        server,
-        from: None,
-        auth: token,
-    };
-
-    let mut buf = [0u8; 1024];
-    let mut wire = Reporting::new(&mut session);
-    let probed = stream::probe_length(&mut wire, &request, &mut buf).await;
-    let answer = probed.map_err(|e| wire.explain(e))?;
-    let _ = session.close().await;
-    Ok(answer)
-}
-
 /// What to download, and the token that authorises it.
 ///
 /// A struct rather than separate parameters, so they cannot be swapped by
@@ -722,6 +677,22 @@ pub async fn get_path(
     path: &str,
     sink: &mut dyn FnMut(&[u8]) -> bool,
 ) -> Result<u32, Error> {
+    let mut request = [0u8; 256];
+    let request_len = teddiebox_cloud::build_path_request(&mut request, path, server, None)
+        .map_err(Error::Cloud)?;
+    exchange(client, stack, server, &request[..request_len], sink).await
+}
+
+/// Sends `request`, a whole HTTP request, to `server`, passes the answer's
+/// body to `sink`, and returns how many bytes it carried. As for
+/// [`get_path`], `sink` returns `false` to stop.
+pub async fn exchange(
+    client: &Client,
+    stack: &Stack<'_>,
+    server: &str,
+    request: &[u8],
+    sink: &mut dyn FnMut(&[u8]) -> bool,
+) -> Result<u32, Error> {
     let mut name = [0u8; MAX_NAME];
     let (_host, address, port) = resolve(stack, server, &mut name).await?;
 
@@ -733,13 +704,9 @@ pub async fn get_path(
     let mut session = client.session(socket, true).map_err(Error::Handshake)?;
     handshake(client, &mut session).await?;
 
-    let mut request = [0u8; 256];
-    let request_len = teddiebox_cloud::build_path_request(&mut request, path, server, None)
-        .map_err(Error::Cloud)?;
-
     let mut buf = [0u8; 1024];
     let mut wire = Reporting::new(&mut session);
-    let opened = stream::begin_prepared(&mut wire, &request[..request_len], &mut buf).await;
+    let opened = stream::begin_prepared(&mut wire, request, &mut buf).await;
     let (body_length, prefix) = match opened.map_err(|e| wire.explain(e))? {
         Begun::NotFound | Begun::Unchanged => return Err(Error::NoContent),
         Begun::Content {

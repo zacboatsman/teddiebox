@@ -3,9 +3,7 @@
 //! Each test needs the local teddyCloud: run them with `just teddycloud-test`.
 
 use pollster::block_on;
-use teddiebox_cloud::{
-    begin, begin_prepared, probe_length, Begun, Body, CloudError, ContentRequest, Probed,
-};
+use teddiebox_cloud::{begin, begin_prepared, Begun, Body, CloudError, ContentRequest};
 use teddycloud_probe::{fixture_taf, Connection, Harness, FIXTURE_UID};
 
 fn fixture() -> Vec<u8> {
@@ -141,23 +139,4 @@ fn a_resumed_download_gets_the_rest_of_the_story_from_where_it_stopped() {
         bytes == story[from as usize..],
         "the body is not the rest of the story"
     );
-}
-
-#[test]
-#[ignore = "needs the local teddyCloud: just teddycloud-test"]
-fn a_length_probe_reports_the_length_of_the_story() {
-    // Given
-    let harness = Harness::from_env().expect("a prepared teddyCloud");
-    let mut connection = harness.connect().expect("a connection");
-    let mut buf = [0u8; 4096];
-
-    // When
-    let probed = block_on(probe_length(
-        &mut connection,
-        &request(&harness, Some(&TOKEN), None),
-        &mut buf,
-    ));
-
-    // Then
-    assert_eq!(probed, Ok(Probed::Length(fixture().len() as u32)));
 }

@@ -42,6 +42,7 @@ mod tests {
             length,
             etag: None,
             order: None,
+            stale: false,
         }
     }
 
