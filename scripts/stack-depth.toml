@@ -1,0 +1,332 @@
+# What `scripts/stack-depth.py` cannot read from the image, each with why.
+#
+# Patterns are Python regular expressions over objdump's demangled names. An
+# `indirect` caller pattern is searched for; the others match whole names.
+
+# Where the main stack's use starts. The radio's own tasks run on stacks
+# esp-rtos allocates from the heap, and are no roots here.
+[[roots]]
+name = "main task"
+functions = ["main"]
+
+# Interrupts land on whatever stack is running, and nest: a handler runs at
+# its level, so each higher level can interrupt it. Every level counts on
+# top of the task, from its vector, which saves the interrupted context
+# there. Level 1 interrupts arrive as user exceptions. Kernel and double
+# exceptions follow only a fault, which resets the box as a panic does.
+[[roots]]
+name = "level 1 interrupt"
+functions = ["_UserExceptionVector"]
+interrupt = true
+
+[[roots]]
+name = "level 2 interrupt"
+functions = ["_Level2InterruptVector"]
+interrupt = true
+
+[[roots]]
+name = "level 3 interrupt"
+functions = ["_Level3InterruptVector"]
+interrupt = true
+
+[[roots]]
+name = "level 4 interrupt"
+functions = ["_Level4InterruptVector"]
+interrupt = true
+
+[[roots]]
+name = "level 5 interrupt"
+functions = ["_Level5InterruptVector"]
+interrupt = true
+
+[[roots]]
+name = "level 6 interrupt"
+functions = ["_Level6InterruptVector"]
+interrupt = true
+
+[[roots]]
+name = "level 7 interrupt"
+functions = ["_Level7InterruptVector"]
+interrupt = true
+
+# A panic resets the box. Running out of stack inside the panic handler turns
+# that reset into the same reset, without its crash record, so the handler's
+# depth is not counted on top of the deepest code that could panic.
+[[ends]]
+functions = 'core::panicking::.*|__rustc::rust_begin_unwind|core::slice::index::slice_index_fail.*|core::str::slice_error_fail.*|core::option::(unwrap|expect)_failed|core::result::unwrap_failed'
+
+# An interrupt runs the handler its entry in `__INTERRUPTS` holds: the one
+# linked there, or one esp-hal's binders wrote at run time, which their
+# callers hand them.
+[[indirect]]
+caller = '^__level_[1-7]_interrupt$'
+tables = '^__INTERRUPTS$'
+loaded_by = '(set_interrupt_handler|::bind_handler|::bind_default_interrupt_handler|::gpio::low_level::version::enable_interrupt|<esp_hal::rsa::RsaBackend>::process_item|<esp_rtos::timer::TimeDriver>::new|esp_rtos::scheduler::start_with_idle_hook)'
+
+# esp-radio's interrupt calls the ISR the Wi-Fi blob gave its `set_isr`: the
+# blob's one, `wDev_ProcessFiq`, which `ic_set_interrupt_handler` registers.
+[[indirect]]
+caller = '^<esp_radio::interrupt_dispatch::Handler>::dispatch$'
+targets = ['^wDev_ProcessFiq$']
+
+# The Wi-Fi blob calls esp-radio's OS adapter through this pointer.
+# `wifi_osi_funcs_register` sets it once, refusing a second table, to the
+# one `esp_wifi_init` is given: esp-radio's, a `static` in flash.
+[[cells]]
+symbol = 'g_osi_funcs_p'
+holds = '__ESP_RADIO_G_WIFI_OSI_FUNCS'
+
+# The supplicant's copy of it, which `esp_supplicant_init` sets, its one
+# writer.
+[[cells]]
+symbol = 'wifi_funcs'
+holds = '__ESP_RADIO_G_WIFI_OSI_FUNCS'
+
+# mbedtls allocates through these, which keep the `calloc` and `free` they
+# start with: only `mbedtls_platform_set_calloc_free` writes them, and the
+# image does not link it.
+[[cells]]
+symbol = 'mbedtls_calloc_func'
+holds = 'calloc'
+
+[[cells]]
+symbol = 'mbedtls_free_func'
+holds = 'free'
+
+# embassy's executor polls each spawned task through the pointer in its
+# header: one `TaskStorage::poll` per task.
+[[indirect]]
+caller = '^<embassy_executor::raw::Executor>::poll$'
+targets = ['^<embassy_executor::raw::TaskStorage<.*>>::poll$']
+
+# The blob's own function table, `net80211_funcs`, a heap block that
+# `net80211_funcs_init` and `net80211_softap_funcs_init` fill.
+# `esp_wifi_get_config` calls its entry at offset 208, which the latter sets
+# to `wifi_softap_get_config`.
+[[indirect]]
+caller = '^esp_wifi_get_config$'
+targets = ['^wifi_softap_get_config$']
+
+# Calls that run on another task's stack. `ieee80211_ioctl` runs a request's
+# handler itself only when the Wi-Fi task calls it (it asks
+# `current_task_is_wifi_task`); from any other task it posts the request
+# to that task with `pp_post` and waits.
+[[elsewhere]]
+caller = '^ieee80211_ioctl$'
+callee = '^ieee80211_ioctl_process$'
+
+# Hooks only the function that calls them names, null from the start:
+# nothing registers a network stack buffer callback or a GPIO debug hook.
+[[indirect]]
+caller = '^(ieee80211_alloc_tx_buf|wifi_gpio_debug)$'
+targets = []
+
+# The Wi-Fi blob's printf writes through `_out_buffer` or `_out_null`.
+[[indirect]]
+caller = '^(_vsnprintf|_out_rev|_etoa|_ftoa|_ntoa_\w+)$'
+targets = ['^_out_(buffer|null)$']
+
+# The callback a blocking `eloop` timeout completes with, at offset 36 of the
+# timeout: `eloop_register_timeout`, which makes every timeout this image
+# has, sets it to null.
+[[indirect]]
+caller = '^eloop_destroy$'
+targets = []
+
+# Waking a task through its `Waker`. The image's one `RawWakerVTable` is
+# embassy-executor's: nothing links `Waker::noop` or `block_on`'s. smoltcp,
+# embassy-net, embassy-time's queue, and embassy-sync's wait queues and
+# signals call through nothing else, apart from smoltcp's timestamp
+# generator below.
+# mbedtls-rs's TLS step calls its closure directly and only wakes through
+# a pointer, and its esp-hal backends only drop the wakers of finished work.
+[[indirect]]
+caller = '^(<smoltcp::|<embassy_net::|<embassy_sync::signal::Signal<|<core::future::poll_fn::PollFn<<embassy_net::|<embassy_time_queue_utils::|<embassy_sync::waitqueue::|<embassy_futures::yield_now::|core::ptr::drop_in_place::<smoltcp::|<heapless::vec::VecInner<core::task::wake::Waker,|<core::future::poll_fn::PollFn<<mbedtls_rs::session::asynch::MBio<.*>>::call_mbedtls<|<mbedtls_rs_sys::hook::backend::esp::)'
+targets = ['^embassy_executor::raw::waker::(clone|wake|drop)$']
+
+# The same, in the critical sections that guard a waker, a `Signal`'s
+# state, which holds one, or a pub-sub channel's, which holds its
+# subscribers'.
+[[indirect]]
+caller = '^<((embassy_sync::blocking_mutex::raw::\w+|esp_sync::RawMutex) as embassy_sync::blocking_mutex::raw::RawMutex>::lock::<.*|embassy_sync::blocking_mutex::Mutex<[\w:]+, )core::cell::(Cell<(core::option::Option<core::task::wake::Waker>|embassy_sync::signal::State<)|RefCell<embassy_sync::pubsub::PubSubState<)'
+targets = ['^embassy_executor::raw::waker::(clone|wake|drop)$']
+
+# smoltcp calls a TCP socket's timestamp generator only once one is set, and
+# nothing calls `set_tsval_generator`.
+[[indirect]]
+caller = '^<smoltcp::wire::tcp::TcpTimestampRepr>::generate_reply_with_tsval$'
+targets = []
+
+# esp-radio's Wi-Fi state lock, made on first use by the closure it was
+# declared with.
+[[indirect]]
+caller = '^<embassy_sync::lazy_lock::LazyLock<esp_radio_rtos_driver::semaphore::SemaphoreHandle>>::ensure_init$'
+targets = ['^<esp_radio::wifi::state::locked::LOCK::\{closure#0\} as core::ops::function::FnOnce<\(\)>>::call_once$']
+
+# esp-hal's crypto work queue calls the driver it is configured with through
+# a `VTable` of closures, the drivers' own or `VTable::noop`'s, and wakes
+# the tasks waiting for work items.
+[[indirect]]
+caller = '^<(esp_sync::NonReentrantMutex<)?esp_hal::work_queue::Inner<'
+targets = [
+  '^<esp_hal::\w+::\w+_VTABLE::\{closure#\d+\} as core::ops::function::FnOnce<',
+  '^<<esp_hal::work_queue::VTable<.*>>::noop::\{closure#\d+\} as core::ops::function::FnOnce<',
+  '^embassy_executor::raw::waker::(clone|wake|drop)$',
+]
+
+# An LED channel calls its timer as a `&dyn TimerIFace`, which only esp-hal's
+# `Timer` implements.
+[[indirect]]
+caller = '^<esp_hal::ledc::channel::Channel<esp_hal::ledc::LowSpeed> as esp_hal::ledc::channel::ChannelIFace<esp_hal::ledc::LowSpeed>>::'
+targets = ['^<esp_hal::ledc::timer::Timer<esp_hal::ledc::LowSpeed> as esp_hal::ledc::timer::TimerIFace<esp_hal::ledc::LowSpeed>>::']
+
+# The hooks esp-hal's wake-up sources register for sleep: every
+# `enable_with_hooks` caller's.
+[[indirect]]
+caller = '^esp_hal::rtc_cntl::sleep::wakeup::run_(entry|exit)_hooks$'
+targets = [
+  '^esp_hal::gpio::wakeup::(entry|exit)_hook$',
+  '^esp_hal::rtc_cntl::sleep::timer::entry_hook$',
+  '^esp_hal::soc::\w+::lp_core::.*keep_low_power_domain$',
+  '^esp_hal::uart::low_level::.*keep_peripherals_powered$',
+]
+
+# mbedtls-rs-sys's hooks: a hooked algorithm's C entry point calls the
+# `&'static dyn` implementation `hook_*` set (esp-hal's accelerators, from
+# `tls.rs`), or, in the context, the software one.
+[[indirect]]
+caller = '^(mbedtls_(sha(1|224|256|384|512)|aes)_\w+|mbedtls_mpi_exp_mod|mbedtls_ecp_check_pubkey|ecp_mul_restartable_internal)$'
+targets = [' as mbedtls_rs_sys::hook::(digest|aes|exp_mod|ecp)::Mbedtls\w+>::']
+
+# mbedtls calls a key through its `pk_info`, and a cipher through its base:
+# tables in flash.
+[[indirect]]
+caller = '^mbedtls_pk_\w+$'
+tables = '^mbedtls_(rsa|eckey|eckeydh|ecdsa|rsa_alt|ecdsa_opaque|opaque)_info$'
+
+[[indirect]]
+caller = '^mbedtls_cipher_\w+$'
+tables = '^(aes|gcm_aes|ccm_aes|chacha20|chachapoly|camellia|gcm_camellia|ccm_camellia|aria|gcm_aria|ccm_aria|des|des_ede|des_ede3)_info$'
+
+# Elliptic-curve arithmetic reduces through its curve's `modp`, which the
+# curve's set-up points at one of these.
+[[indirect]]
+caller = '^mbedtls_mpi_mul_mod$'
+targets = ['^ecp_mod_\w+$']
+
+# The random number generators mbedtls is handed: mbedtls-rs's, and the
+# deterministic and PSA ones mbedtls passes on itself.
+[[indirect]]
+caller = '^(mbedtls_mpi_core_fill_random|mbedtls_rsa_\w+)$'
+targets = ['^(mbedtls_rs::mbedtls_rng|mbedtls_hmac_drbg_random|mbedtls_psa_get_random)$']
+
+# HMAC-DRBG reseeds from the entropy source `mbedtls_hmac_drbg_seed` sets,
+# which the image does not link: `seed_buf`, the one it has, sets none.
+[[indirect]]
+caller = '^hmac_drbg_reseed_core$'
+targets = []
+
+# TLS and certificates: the handshake's checksum, verify, finished and PRF
+# functions, which mbedtls installs itself, and the callbacks mbedtls-rs
+# sets: BIO, RNG, certificate verification and debug output. The others
+# (session cache and tickets, timers, SNI, PSK, certificate callbacks,
+# extension parsing) stay null.
+[[indirect]]
+caller = '^(mbedtls_ssl_\w+|ssl_(?!calc_)[\w$]+|mbedtls_x509_\w+|x509_[\w$]+)$'
+targets = [
+  '^(ssl_update_checksum|ssl_calc_verify|ssl_calc_finished|tls_prf)_[\w$]+$',
+  '^<mbedtls_rs::session::(asynch|blocking)::\w+<.*>>::raw_(send|receive)$',
+  '^(mbedtls_rs::mbedtls_rng|mbedtls_hmac_drbg_random|mbedtls_psa_get_random)$',
+  '^mbedtls_rs::session::verify_skip_hostname_mismatch$',
+  '^mbedtls_dbg_print$',
+]
+
+# The handshake's finished and verify computations call its PRF.
+[[indirect]]
+caller = '^ssl_calc_(finished|verify)_tls_[\w$]+$'
+targets = ['^tls_prf_\w+$']
+
+# ASN.1 sequences are walked with the callback their one caller passes.
+[[indirect]]
+caller = '^mbedtls_asn1_traverse_sequence_of$'
+targets = ['^asn1_get_sequence_of_cb$']
+
+# Translating a PSA error falls back to the function its caller names.
+[[indirect]]
+caller = '^psa_status_to_mbedtls$'
+targets = ['^psa_(generic|pk)_status_to_mbedtls$']
+
+# mbedtls-rs draws randomness from the `&mut dyn CryptoRng` its `Tls` was
+# made with: teddiebox's `HardwareRng`.
+[[indirect]]
+caller = '^mbedtls_rs::mbedtls_rng$'
+targets = ['^<teddiebox_firmware::tls::HardwareRng as rand_core::']
+
+# A peripheral's first user runs the `init` function its guard was made
+# with: esp-hal's empty closure, or a DMA engine's set-up.
+[[indirect]]
+caller = '^<esp_sync::NonReentrantMutex<esp_hal::system::RefCounts>>::with::<\(\), <esp_hal::system::PeripheralClockControl>::request_peripheral::\{closure#0\}>$'
+targets = [
+  '^<<esp_hal::system::\w+PeripheralGuard(<\w+>)?>::new::\{closure#0\} as core::ops::function::FnOnce<\(\)>>::call_once$',
+  '^esp_hal::dma::engine::gdma::init_dma_racey$',
+  '^esp_hal::dma::engine::spi::enable_spi_dma$',
+]
+
+# Formatting: `core::fmt::write` calls the function each argument carries,
+# the debug builders a `&dyn Debug`, and everything writes to its
+# destination as a `&mut dyn Write`.
+[[indirect]]
+caller = 'core::fmt::'
+targets = [
+  ' as core::fmt::(Display|Debug|LowerHex|UpperHex|Binary|Octal|LowerExp|UpperExp|Pointer)>::fmt$',
+  ' as core::fmt::Write>::write_(str|char|fmt)$',
+]
+
+# teddiebox's own code calls its closures as `&mut dyn FnMut` only in
+# `tls.rs` and `audio.rs`.
+[[indirect]]
+caller = '^<?teddiebox_firmware::(tls|audio)::'
+closures = '^teddiebox_firmware::'
+
+# Elsewhere it calls only the LED controller's timer, as a `&dyn
+# TimerIFace`. Code inlined into it may also wake a task or format.
+[[indirect]]
+caller = '^<?teddiebox_firmware::'
+targets = [
+  '^<esp_hal::ledc::timer::Timer<esp_hal::ledc::LowSpeed> as esp_hal::ledc::timer::TimerIFace<esp_hal::ledc::LowSpeed>>::',
+  '^embassy_executor::raw::waker::(clone|wake|drop)$',
+  ' as core::fmt::(Display|Debug|LowerHex|UpperHex|Binary|Octal|LowerExp|UpperExp|Pointer)>::fmt$',
+  ' as core::fmt::Write>::write_(str|char|fmt)$',
+]
+
+# Recursion, each with how many of its functions are active at once at most.
+
+# A band of a CELT frame splits in two while `LM` is not -1, lowering it by
+# one: from the mode's `maxLM`, 3, five levels.
+[[recursion]]
+functions = 'quant_partition'
+depth = 5
+
+# Redundancy and concealment decode a frame, or FEC a packet, once more,
+# without either again.
+[[recursion]]
+functions = 'opus_decode_frame|opus_decode_native'
+depth = 2
+
+# The printf prints a large float as `_etoa`, which prints the normalised
+# mantissa with `_ftoa`, which then does not go back.
+[[recursion]]
+functions = '_etoa|_ftoa'
+depth = 3
+
+# GCM runs its block cipher through the cipher layer again: an AES cipher
+# inside the GCM one, each at most four of these functions deep.
+[[recursion]]
+functions = 'mbedtls_cipher_\w+|mbedtls_gcm_[\w$]+|gcm_[\w$]+'
+depth = 8
+
+# Formatting a value whose formatting formats another nests
+# `core::fmt::write`. Weighed from the image: see `formatting_bound`.
+[[recursion]]
+functions = '.*core::fmt::.*'
+depth = "formatting"
