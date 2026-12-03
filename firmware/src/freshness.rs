@@ -9,6 +9,7 @@ use core::cell::RefCell;
 use critical_section::Mutex as CsMutex;
 use embassy_net::Stack;
 use teddiebox_cloud::freshness::{self, BATCH};
+use teddiebox_config::BoxSettings;
 use teddiebox_core::heapless::Vec;
 use teddiebox_download::ContentPath;
 
@@ -27,6 +28,9 @@ struct Story {
 /// The stories to ask about, then the answer for each. One list for both,
 /// so the answer costs no memory of its own.
 static STORIES: CsMutex<RefCell<Vec<Story, BATCH>>> = CsMutex::new(RefCell::new(Vec::new()));
+
+/// The settings in the last answer, until the media task takes them.
+static SETTINGS: CsMutex<RefCell<Option<BoxSettings>>> = CsMutex::new(RefCell::new(None));
 
 /// Lists up to [`BATCH`] downloaded stories with the audio ids of their
 /// copies, for [`check`]. Media task, card in hand.
@@ -91,7 +95,16 @@ pub(crate) async fn check(client: &tls::Client, stack: &Stack<'_>, server: &str)
                 marked += 1;
             }
         });
-        read.map(|_| marked)
+        read.map(|settings| {
+            *SETTINGS.borrow_ref_mut(cs) = Some(BoxSettings::from_teddycloud(
+                settings.speaker_limit,
+                settings.headphone_limit,
+                settings.slap_enabled,
+                settings.slap_back_left,
+                settings.led,
+            ));
+            marked
+        })
     });
     match marked {
         Ok(marked) => {
@@ -105,9 +118,13 @@ pub(crate) async fn check(client: &tls::Client, stack: &Stack<'_>, server: &str)
 /// seven settings fields.
 const ANSWER: usize = BATCH * 9 + 64;
 
-/// Marks on the card the stories the server has newer copies of, and
-/// forgets the list. Media task, card in hand.
+/// Marks on the card the stories the server has newer copies of, forgets
+/// the list, and takes the settings the answer carried. Media task, card in
+/// hand.
 pub(crate) fn mark(card: &Mounted) {
+    if let Some(settings) = critical_section::with(|cs| SETTINGS.borrow_ref_mut(cs).take()) {
+        crate::take_server_settings(card, settings);
+    }
     let marked: Vec<ContentPath, BATCH> = critical_section::with(|cs| {
         let mut stories = STORIES.borrow_ref_mut(cs);
         if !stories.iter().any(|story| story.marked) {

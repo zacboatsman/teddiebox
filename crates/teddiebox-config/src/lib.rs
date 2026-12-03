@@ -112,6 +112,142 @@ pub struct Config {
     pub language: Option<Language>,
 }
 
+/// The settings teddyCloud's web interface sets too, which reach the box in
+/// the freshness check's answer. Each is `None` where nothing set it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BoxSettings {
+    pub speaker_volume_limit: Option<u8>,
+    pub headphone_volume_limit: Option<u8>,
+    pub led_brightness: Option<LedBrightness>,
+    pub tilt_and_tap: Option<bool>,
+    pub tap_forward: Option<TapForward>,
+}
+
+/// Room for [`BoxSettings::render`].
+pub const MAX_BOX_SETTINGS: usize = 160;
+
+impl BoxSettings {
+    pub const NONE: Self = Self {
+        speaker_volume_limit: None,
+        headphone_volume_limit: None,
+        led_brightness: None,
+        tilt_and_tap: None,
+        tap_forward: None,
+    };
+
+    /// teddyCloud's values, as its freshness check answer carries them
+    /// (`toniebox.pb.freshness-check.fc-response.proto`): the volume limits
+    /// 0 to 3, slaps on, slaps back on the left, and the light 0 on, 1 off,
+    /// 2 dimmed. A value out of range sets nothing.
+    pub fn from_teddycloud(
+        speaker_limit: Option<u8>,
+        headphone_limit: Option<u8>,
+        slap_enabled: Option<bool>,
+        slap_back_left: Option<bool>,
+        led: Option<u8>,
+    ) -> Self {
+        let limit = |level: Option<u8>| level.filter(|&level| level <= 3);
+        Self {
+            speaker_volume_limit: limit(speaker_limit),
+            headphone_volume_limit: limit(headphone_limit),
+            led_brightness: led.and_then(|led| match led {
+                0 => Some(LedBrightness::On),
+                1 => Some(LedBrightness::Off),
+                2 => Some(LedBrightness::Dimmed),
+                _ => None,
+            }),
+            tilt_and_tap: slap_enabled,
+            tap_forward: slap_back_left.map(|back_left| {
+                if back_left {
+                    TapForward::Right
+                } else {
+                    TapForward::Left
+                }
+            }),
+        }
+    }
+
+    fn of(config: &Config) -> Self {
+        Self {
+            speaker_volume_limit: config.speaker_volume_limit,
+            headphone_volume_limit: config.headphone_volume_limit,
+            led_brightness: config.led_brightness,
+            tilt_and_tap: config.tilt_and_tap,
+            tap_forward: config.tap_forward,
+        }
+    }
+
+    /// Each setting from `self`, else from `under`.
+    fn or(self, under: Self) -> Self {
+        Self {
+            speaker_volume_limit: self.speaker_volume_limit.or(under.speaker_volume_limit),
+            headphone_volume_limit: self.headphone_volume_limit.or(under.headphone_volume_limit),
+            led_brightness: self.led_brightness.or(under.led_brightness),
+            tilt_and_tap: self.tilt_and_tap.or(under.tilt_and_tap),
+            tap_forward: self.tap_forward.or(under.tap_forward),
+        }
+    }
+
+    fn apply_to(self, config: &mut Config) {
+        config.speaker_volume_limit = self.speaker_volume_limit;
+        config.headphone_volume_limit = self.headphone_volume_limit;
+        config.led_brightness = self.led_brightness;
+        config.tilt_and_tap = self.tilt_and_tap;
+        config.tap_forward = self.tap_forward;
+    }
+
+    /// Reads them back from [`Self::render`]'s text, with `config.txt`'s
+    /// keys. A line that does not read sets nothing.
+    pub fn parse(text: &str) -> Self {
+        let mut fields = Fields::default();
+        for line in text.lines() {
+            if let Some((key, value)) = line.split_once('=') {
+                let _ = fields.apply(key.trim(), value.trim());
+            }
+        }
+        Self {
+            speaker_volume_limit: fields.speaker_volume_limit,
+            headphone_volume_limit: fields.headphone_volume_limit,
+            led_brightness: fields.led_brightness,
+            tilt_and_tap: fields.tilt_and_tap,
+            tap_forward: fields.tap_forward,
+        }
+    }
+
+    /// As text, with `config.txt`'s keys and values.
+    pub fn render(&self) -> String<MAX_BOX_SETTINGS> {
+        use core::fmt::Write;
+        let mut out = String::new();
+        // The longest text fits MAX_BOX_SETTINGS; see
+        // `the_longest_box_settings_fit_their_room`.
+        if let Some(level) = self.speaker_volume_limit {
+            let _ = writeln!(out, "speaker_volume_limit = {level}");
+        }
+        if let Some(level) = self.headphone_volume_limit {
+            let _ = writeln!(out, "headphone_volume_limit = {level}");
+        }
+        if let Some(led) = self.led_brightness {
+            let led = match led {
+                LedBrightness::On => "on",
+                LedBrightness::Dimmed => "dimmed",
+                LedBrightness::Off => "off",
+            };
+            let _ = writeln!(out, "led_brightness = {led}");
+        }
+        if let Some(on) = self.tilt_and_tap {
+            let _ = writeln!(out, "tilt_and_tap = {}", if on { "yes" } else { "no" });
+        }
+        if let Some(side) = self.tap_forward {
+            let side = match side {
+                TapForward::Left => "left",
+                TapForward::Right => "right",
+            };
+            let _ = writeln!(out, "tap_forward = {side}");
+        }
+        out
+    }
+}
+
 /// The side of the box whose slap skips forward; the other skips back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TapForward {
@@ -304,6 +440,11 @@ pub fn split_host_port(
 pub struct Settings {
     held: Config,
     overridden: Overridden,
+    /// What the card says of the settings teddyCloud can set too: a value
+    /// there pins the setting.
+    card_says: BoxSettings,
+    /// What teddyCloud last said of them.
+    server_says: BoxSettings,
 }
 
 impl Settings {
@@ -334,6 +475,8 @@ impl Settings {
                 update_url: false,
                 setup_password: false,
             },
+            card_says: BoxSettings::NONE,
+            server_says: BoxSettings::NONE,
         }
     }
 
@@ -348,7 +491,25 @@ impl Settings {
     /// *after* something was typed: the card is mounted on first use, often by
     /// a network command.
     pub fn take_card(&mut self, card: Config) {
+        self.card_says = BoxSettings::of(&card);
         self.held = self.overridden.merge(card, &self.held);
+        self.settle();
+    }
+
+    /// Takes what teddyCloud says of its settings, for every one the card
+    /// does not set.
+    pub fn take_server(&mut self, server: BoxSettings) {
+        self.server_says = server;
+        self.settle();
+    }
+
+    /// What teddyCloud last said, to keep on the card.
+    pub fn server_says(&self) -> BoxSettings {
+        self.server_says
+    }
+
+    fn settle(&mut self) {
+        self.card_says.or(self.server_says).apply_to(&mut self.held);
     }
 
     /// Sets the first network's name.
@@ -1858,5 +2019,118 @@ mod tests {
             .map(|network| network.ssid.as_str())
             .collect();
         assert_eq!(ssids, ["Typed", "Grandma"]);
+    }
+
+    /// teddyCloud's meanings, from its proto's comments.
+    #[test]
+    fn teddycloud_s_values_mean_what_its_interface_says() {
+        // Given: limits 2 and 3, slaps on and back on the left, light dimmed
+        let server = (Some(2), Some(3), Some(true), Some(true), Some(2));
+
+        // When
+        let settings =
+            BoxSettings::from_teddycloud(server.0, server.1, server.2, server.3, server.4);
+
+        // Then
+        assert_eq!(
+            settings,
+            BoxSettings {
+                speaker_volume_limit: Some(2),
+                headphone_volume_limit: Some(3),
+                led_brightness: Some(LedBrightness::Dimmed),
+                tilt_and_tap: Some(true),
+                tap_forward: Some(TapForward::Right),
+            }
+        );
+    }
+
+    #[test]
+    fn a_value_out_of_teddycloud_s_range_sets_nothing() {
+        // Given
+        let (limit, led) = (Some(4), Some(3));
+
+        // When
+        let settings = BoxSettings::from_teddycloud(limit, limit, None, None, led);
+
+        // Then
+        assert_eq!(settings, BoxSettings::NONE);
+    }
+
+    /// A key in `config.txt` pins its setting; the server sets the rest.
+    #[test]
+    fn the_card_s_settings_win_over_the_server_s() {
+        // Given
+        let mut settings = Settings::new();
+        settings.take_card(
+            Config::parse("ssid = A\nserver = s:1\nspeaker_volume_limit = 1\n").unwrap(),
+        );
+
+        // When
+        settings.take_server(BoxSettings {
+            speaker_volume_limit: Some(3),
+            headphone_volume_limit: Some(2),
+            ..BoxSettings::NONE
+        });
+
+        // Then
+        let c = settings.config();
+        assert_eq!(
+            (c.speaker_volume_limit, c.headphone_volume_limit),
+            (Some(1), Some(2))
+        );
+    }
+
+    /// The server's word, kept on the card, arrives before the card's
+    /// config is read at boot.
+    #[test]
+    fn the_server_s_settings_outlast_a_later_card_read() {
+        // Given
+        let mut settings = Settings::new();
+        settings.take_server(BoxSettings {
+            tilt_and_tap: Some(false),
+            ..BoxSettings::NONE
+        });
+
+        // When
+        settings.take_card(Config::parse("ssid = A\nserver = s:1\n").unwrap());
+
+        // Then
+        assert_eq!(settings.config().tilt_and_tap, Some(false));
+    }
+
+    #[test]
+    fn box_settings_survive_the_trip_through_the_card() {
+        // Given
+        let kept = BoxSettings {
+            speaker_volume_limit: Some(0),
+            headphone_volume_limit: Some(3),
+            led_brightness: Some(LedBrightness::Off),
+            tilt_and_tap: Some(true),
+            tap_forward: Some(TapForward::Left),
+        };
+
+        // When
+        let back = BoxSettings::parse(&kept.render());
+
+        // Then
+        assert_eq!(back, kept);
+    }
+
+    #[test]
+    fn the_longest_box_settings_fit_their_room() {
+        // Given
+        let longest = BoxSettings {
+            speaker_volume_limit: Some(3),
+            headphone_volume_limit: Some(3),
+            led_brightness: Some(LedBrightness::Dimmed),
+            tilt_and_tap: Some(false),
+            tap_forward: Some(TapForward::Right),
+        };
+
+        // When
+        let back = BoxSettings::parse(&longest.render());
+
+        // Then: nothing was cut off
+        assert_eq!(back, longest);
     }
 }

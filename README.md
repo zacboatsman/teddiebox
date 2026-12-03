@@ -166,9 +166,6 @@ blinks red for twenty seconds and sleeps. Press an ear to start it again.
   ear presses, slaps, tilts, playback start and stop, charger in or out.
   teddyCloud shows them as the box's live state and publishes them over MQTT.
   teddiebox sends none of these.
-- **Settings from teddyCloud.** Stock gets its volume limit, slap setting and
-  similar settings from the server. teddiebox reads settings only from
-  `config.txt`.
 - **Updates over the air.** See [Updates over the air](#updates-over-the-air).
 
 ## Configuration
@@ -208,6 +205,13 @@ Options:
 | `language` | `de` | which of the card's system sounds the box speaks: `de`, `en-gb`, `en-us` or `fr` |
 
 A file without `ssid` or `server` is rejected.
+
+**teddyCloud's settings for the box apply too**, as on a stock box: the volume
+limits, `led_brightness`, `tilt_and_tap` and `tap_forward`, from teddyCloud's
+web interface. A key in `config.txt` pins its setting; the others take
+teddyCloud's value, else the default above. They arrive with the check for new
+stories after boot and on "connect now", and the box keeps the last ones in
+`CACHE/SETTINGS.TXT`.
 
 **Trust `server`.** The box verifies the server's certificate against
 `cert/tcca.der` on the SD card, and sends it its own certificate and the placed
