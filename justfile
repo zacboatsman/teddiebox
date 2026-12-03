@@ -241,6 +241,15 @@ fuzz target="" seconds="60":
 mutants *args:
     cargo mutants --jobs "${MUTANTS_JOBS:-4}" {{args}}
 
+# Not a gate: it needs a teddyCloud running locally (see CONTRIBUTING.md).
+# `teddycloud-prepare` enrols a test box on it and puts the stories the tests
+# ask for there; the tests then connect as that box.
+
+# the protocol code against a local teddyCloud
+teddycloud-test:
+    TEDDIEBOX_TEDDYCLOUD_DIR="{{justfile_directory()}}/target/teddycloud" cargo run -q -p teddycloud-probe --bin teddycloud-prepare
+    TEDDIEBOX_TEDDYCLOUD_DIR="{{justfile_directory()}}/target/teddycloud" cargo test -p teddycloud-probe -- --ignored
+
 # format the tree rather than checking it
 #
 # Every workspace, like `fmt`: formatting only the root would leave

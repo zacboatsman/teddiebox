@@ -90,6 +90,11 @@ the code that passes it. Refactor after every green.
   and each missed mutant needs a judgement.
 - `just fuzz` searches the parsers for crashes and hangs. Each run finds
   different inputs, so it cannot give a commit a pass or fail.
+- `just teddycloud-test` runs the protocol code against a teddyCloud running
+  locally in Docker, with its box port on `127.0.0.1:10443` and container name
+  `teddycloud`. `TEDDIEBOX_TEDDYCLOUD_ADDRESS` and
+  `TEDDIEBOX_TEDDYCLOUD_CONTAINER` override them. Use the build your box will
+  talk to. Not a gate.
 
 ## Before committing
 
