@@ -17,6 +17,7 @@ pub mod power;
 pub mod scan;
 pub mod setup_request;
 pub mod sounds;
+pub mod supervisor;
 pub mod tone;
 mod types;
 mod volume;
