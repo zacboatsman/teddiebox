@@ -1,0 +1,57 @@
+[package]
+name = "teddiebox-tls"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[dependencies]
+# TLS, because teddyCloud only speaks TLS 1.2. `embedded-tls` only supports
+# TLS 1.3. This crate has no `esp-hal` dependency and uses the same
+# `embedded-io-async` 0.7 as `embassy-net` and `teddiebox-cloud`, so no
+# adapter is needed.
+#
+# The features describe the one handshake the server offers
+# (ECDHE-RSA-AES256-GCM-SHA384 over secp256r1, TLS 1.2), because all of this
+# is C code that must fit in flash next to the decoder. They are the whole of
+# mbedtls's configuration: the firmware adds only its chip backend.
+#
+# This list cannot remove anything: `mbedtls-rs` always enables `tls-core`,
+# `tls-server` and `tls-proto-tls13` in `mbedtls-rs-sys`, so TLS 1.3, the
+# server side and ECDHE-ECDSA are always compiled in. Removing them needs a
+# change in the vendored crate (`scripts/vendor-mbedtls-rs-sys.sh` and
+# `scripts/vendor-mbedtls-rs.sh`). The entries that actually change something
+# are `kex-ecdhe-rsa`, `alg-rsa`, `alg-sha512` and the two content lengths;
+# the rest are on anyway and listed as a record of what the box needs.
+#
+# The content lengths size mbedtls's record buffers, which use the heap.
+# The default, 16384, does not fit: the handshake's RSA operation then runs
+# out of heap. 8192 cannot receive a 16 KB record, so the box asks the server
+# for smaller records; see `scripts/vendor-mbedtls-rs.sh`.
+mbedtls-rs = { version = "0.3", default-features = false, features = [
+    "tls-core",
+    "tls-client",
+    "tls-proto-tls12",
+    "kex-ecdhe-rsa",
+    "curve-secp256r1",
+    "alg-aes",
+    "alg-gcm",
+    "alg-ecdh",
+    "alg-ecp",
+    "alg-rsa",
+    "alg-sha256",
+    "alg-sha512",
+    "x509-parse",
+    "pem-parse",
+    "pk",
+    "entropy",
+    "drbg-ctr",
+    "ssl-in-content-len-8192",
+    "ssl-out-content-len-2048",
+] }

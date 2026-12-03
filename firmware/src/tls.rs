@@ -1,18 +1,17 @@
 //! TLS, limited to the one handshake teddyCloud offers.
 //!
 //! teddyCloud uses CycloneSSL with TLS 1.2 only, so `embedded-tls` (TLS 1.3
-//! only) cannot connect. This module wraps `mbedtls-rs`, limited in
-//! `Cargo.toml` to ECDHE-RSA-AES256-GCM-SHA384 over secp256r1.
+//! only) cannot connect. `teddiebox-tls` holds the client and its mbedtls
+//! configuration; this module puts it on the network and the crypto hardware.
 //!
 //! `embassy_net::tcp::TcpSocket`, [`Session`] and `teddiebox-cloud` all use
 //! `embedded-io-async` 0.7, so no adapter is needed: a session works like an
 //! encrypted socket.
 //!
-//! The server is verified against a CA read from the card. See
-//! [`client_config`] and [`SERVER_IDENTITY`].
+//! The server is verified against a CA read from the card; see
+//! `teddiebox_tls::Client`.
 
 use core::cell::RefCell;
-use core::ffi::CStr;
 use critical_section::Mutex as CsMutex;
 
 use embassy_net::dns::DnsQueryType;
@@ -21,15 +20,30 @@ use embassy_net::{IpAddress, Stack};
 use embassy_time::{Duration, Instant, Timer};
 use esp_hal::peripherals::{AES, RSA, SHA};
 use mbedtls_rs::sys::hook::backend::esp::{EspAccel, EspAccelQueue, EspHooksGuard};
-use mbedtls_rs::{
-    AuthMode, Certificate, ClientSessionConfig, Credentials, PrivateKey, Session, SessionConfig,
-    SessionError, Tls, TlsReference, TlsVersion, X509,
-};
+use mbedtls_rs::{Certificate, Session, SessionError, Tls};
 use static_cell::StaticCell;
 use teddiebox_cloud::stream::{self, Begun, Body, Probed};
 use teddiebox_cloud::{CloudError, ContentRequest, ETag};
 use teddiebox_core::checksum::Crc32;
 use teddiebox_download::Continue;
+use teddiebox_tls::{Identity as Keys, Sources, Warm};
+
+/// The firmware's client lives for the whole run, and reads what it is given
+/// from [`set_identity`] and [`set_anchor`].
+pub type Client = teddiebox_tls::Client<'static, Held>;
+
+/// What [`set_identity`] and [`set_anchor`] hold.
+pub struct Held;
+
+impl Sources<'static> for Held {
+    fn identity(&self) -> Option<Keys<'static>> {
+        identity()
+    }
+
+    fn anchor(&self) -> Option<&'static [u8]> {
+        anchor()
+    }
+}
 
 /// How long to wait for the TCP connect and the handshake.
 ///
@@ -52,7 +66,7 @@ const THROTTLE_WAIT: Duration = Duration::from_millis(50);
 /// Socket buffers for the TLS transport.
 ///
 /// Separate from mbedtls's own record buffers, which are sized by the
-/// `ssl-in-content-len-*` features and come out of the heap.
+/// `ssl-in-content-len-*` features in `teddiebox-tls` and come out of the heap.
 const TCP_BUFFER: usize = 2048;
 
 /// Receive buffer for a story download, which is also the TCP window the box
@@ -125,30 +139,6 @@ pub const CERT_BYTES: usize = 1536;
 /// stack.
 pub const KEY_BYTES: usize = 1280;
 
-/// The common name teddyCloud's server certificate carries.
-///
-/// `mbedtls_ssl_set_hostname` sets two things: the name the certificate is
-/// checked against, *and* the SNI sent to the server. No single value works
-/// for both: this CN contains a space and is not a valid SNI host name, the
-/// real host `teddycloud.local` is not in the certificate, and with no name
-/// mbedtls refuses to verify (`CERTIFICATE_VERIFICATION_WITHOUT_HOSTNAME`).
-///
-/// The build option `MBEDTLS_SSL_SERVER_NAME_INDICATION` only controls
-/// sending SNI; verification reads the hostname separately. So
-/// `scripts/vendor-mbedtls-rs-sys.sh` removes that define from the vendored
-/// crate (it cannot be done in `Cargo.toml`). No SNI is sent, and this name is
-/// only used for verification.
-///
-/// Sending an SNI would break the connection: with any SNI, teddyCloud sends
-/// a `tbs2.tonie.cloud` chain on secp384r1, a curve this build does not
-/// include, and the handshake fails with `MBEDTLS_ERR_SSL_FATAL_ALERT_MESSAGE`.
-/// Without SNI it sends the RSA certificate with this name, signed by the CA
-/// on the card.
-///
-/// Hardcoded because teddyCloud's own certificate generation sets it. If it
-/// ever varies, it should move to the card's config.
-const SERVER_IDENTITY: &CStr = c"TeddyCloud Server";
-
 /// The box's certificate and the key that proves it.
 ///
 /// Kept for the whole run, because each session borrows the certificate
@@ -197,9 +187,9 @@ pub fn is_certificate(der: &[u8]) -> bool {
     der.len() <= CERT_BYTES && Certificate::new_no_copy(der).is_ok()
 }
 
-fn anchor() -> Option<Certificate<'static>> {
+fn anchor() -> Option<&'static [u8]> {
     let held = critical_section::with(|cs| *ANCHOR.borrow_ref(cs))?;
-    Certificate::new_no_copy(&held.certificate[..held.len]).ok()
+    Some(&held.certificate[..held.len])
 }
 
 impl Identity {
@@ -242,8 +232,13 @@ pub fn set_identity(certificate: &[u8], key: &[u8]) -> bool {
     }
 }
 
-fn identity() -> Option<&'static Identity> {
-    critical_section::with(|cs| *IDENTITY.borrow_ref(cs))
+/// The box's identity, read from flash at boot by [`crate::identity::load`].
+fn identity() -> Option<Keys<'static>> {
+    let held: &'static Identity = critical_section::with(|cs| *IDENTITY.borrow_ref(cs))?;
+    Some(Keys {
+        certificate: held.certificate(),
+        key: held.key(),
+    })
 }
 
 /// The one-time mbedtls context, and the RNG it holds.
@@ -329,155 +324,42 @@ pub fn init(sha: SHA<'static>, rsa: RSA<'static>, aes: AES<'static>) -> Option<C
 
     let rng = RNG.try_init(HardwareRng(esp_hal::rng::Rng::new()))?;
     let tls = Tls::new(rng).ok()?;
-    Some(Client {
-        tls: TLS.try_init(tls)?.reference(),
-        credentials: RefCell::new(None),
-        warmed: core::cell::Cell::new(false),
-        resumable: RefCell::new(None),
-    })
+    Some(teddiebox_tls::Client::new(
+        TLS.try_init(tls)?.reference(),
+        Held,
+    ))
 }
 
-/// What every connection needs and none of them should rebuild: the mbedtls
-/// context, and the box's identity parsed once.
-///
-/// **Parsing the key once matters.** Parsing itself takes 2-3 ms, but the
-/// first RSA private operation on a newly parsed key sets up blinding in
-/// software, which takes as long as a whole handshake, without yielding.
-/// With the key parsed once, only the first handshake after boot pays this.
-/// See also [`Client::warm`].
-///
-/// Owned by the network task and lent to each connection, not a static: the
-/// parsed key's reference count is not atomic, so it must have one owner.
-pub struct Client {
-    tls: TlsReference<'static>,
-    /// Filled on first use, not at [`init`], because this may be created
-    /// before `identity::load` has run.
-    credentials: RefCell<Option<Credentials<'static>>>,
-    /// Whether the parsed key has had its first private operation.
-    warmed: core::cell::Cell<bool>,
-    /// The last session the server agreed, offered back on the next
-    /// connection so it can skip the key exchange and the client signature.
-    ///
-    /// Measured on the box: a resumed handshake takes 57 ms against 1.25 s
-    /// for a full one. It uses 1.9 KB of heap. If the server has forgotten the
-    /// session, it just does a full handshake.
-    ///
-    /// Resuming skips checking the server's certificate again, which TLS 1.2
-    /// allows because the session was agreed with a verified server.
-    /// mbedtls-rs also refuses a session saved for another server name, and
-    /// every connection here uses [`SERVER_IDENTITY`].
-    resumable: RefCell<Option<mbedtls_rs::SavedSession>>,
+/// Runs the client's handshake, and says on the console how long it took.
+async fn handshake<T>(client: &Client, session: &mut Session<'_, T>) -> Result<(), Error>
+where
+    T: mbedtls_rs::io::Read + mbedtls_rs::io::Write,
+{
+    let started = Instant::now();
+    let offered = client.handshake(session).await.map_err(Error::Handshake)?;
+    esp_println::println!(
+        "teddiebox: tls handshake {} ms{}",
+        started.elapsed().as_millis(),
+        if offered { ", resumption offered" } else { "" }
+    );
+    Ok(())
 }
 
-impl Client {
-    /// The box's credentials, sharing one parsed key across every session.
-    fn credentials(&self) -> Option<Credentials<'static>> {
-        let mut held = self.credentials.borrow_mut();
-        if held.is_none() {
-            *held = parse_credentials();
-        }
-        held.clone()
-    }
-
-    /// Runs the handshake, offering the last session for resumption, and keeps
-    /// what the server agreed for the next one.
-    ///
-    /// If the server has forgotten the session, it does a full handshake;
-    /// not an error.
-    async fn handshake<T>(&self, session: &mut Session<'_, T>) -> Result<(), Error>
-    where
-        T: mbedtls_rs::io::Read + mbedtls_rs::io::Write,
-    {
-        // Taken, not borrowed: a `RefCell` borrow cannot be held across the
-        // awaits below.
-        let offered = self.resumable.borrow_mut().take();
-        let started = Instant::now();
-        match &offered {
-            Some(saved) => session.connect_with_session(saved).await,
-            None => session.connect().await,
-        }
-        .map_err(Error::Handshake)?;
-        esp_println::println!(
-            "teddiebox: tls handshake {} ms{}",
-            started.elapsed().as_millis(),
-            if offered.is_some() {
-                ", resumption offered"
-            } else {
-                ""
-            }
-        );
-        *self.resumable.borrow_mut() = session.save().ok();
-        Ok(())
-    }
-
-    /// Does the first private-key operation now, so no handshake has to.
-    ///
-    /// The first operation sets up RSA blinding, which blocks this executor
-    /// for as long as a whole handshake takes. The network task calls this
-    /// while Wi-Fi connects, which it waits for anyway. Once per boot; without
-    /// an identity it does nothing and tries again next time.
-    pub fn warm(&self) {
-        if self.warmed.get() {
-            return;
-        }
-        let Some(credentials) = self.credentials() else {
-            return;
-        };
-        let started = Instant::now();
-        match credentials.private_key.warm(self.tls) {
-            Ok(()) => {
-                self.warmed.set(true);
-                esp_println::println!(
-                    "teddiebox: tls key warmed in {} ms",
-                    started.elapsed().as_millis()
-                );
-            }
-            // The handshake repeats this and reports its own errors.
-            Err(e) => esp_println::println!("teddiebox: tls could not warm the key — {e:?}"),
-        }
-    }
-}
-
-/// The client configuration for one connection.
+/// Does the first private-key operation now, so no handshake has to; see
+/// `Client::warm`.
 ///
-/// **No clock is needed.** mbedtls is built without `MBEDTLS_HAVE_TIME_DATE`,
-/// so certificate dates are never checked. The box can verify a chain without
-/// knowing the date, but cannot detect an expired certificate.
-///
-/// The server is always verified: the chain is checked against
-/// `CN=TeddyCloud CA Root Certificate`, from `TCCA.DER` on the card. Without
-/// that file the box cannot download; the check is never skipped.
-///
-/// **The name checked is the server's identity, not its address.**
-/// teddyCloud's certificate has no `subjectAltName` and the common name
-/// "TeddyCloud Server", which will never match `teddycloud.local`. So that CN is
-/// checked (mbedtls uses the CN when there is no SAN). This confirms the chain
-/// reaches our CA and the certificate names the intended server; it does not
-/// confirm that `teddycloud.local` resolves to it. With a private CA that signs
-/// one server, that difference is small.
-///
-/// The name cannot be left unset: mbedtls then refuses to verify
-/// (`CERTIFICATE_VERIFICATION_WITHOUT_HOSTNAME`).
-///
-/// `min_version` is TLS 1.2 because the server offers nothing else.
-///
-/// The box also identifies itself: `creds` is the box's own certificate and
-/// key (from flash), and the tag's 32-byte token goes in an
-/// `Authorization: BD …` header. So whatever answers at `server` gets a
-/// client-authenticated session it could relay to teddyCloud, plus a token
-/// for the figure on the box. The private key never leaves the box. Chain
-/// verification limits this to servers whose certificate the card's CA
-/// signed, but `server` comes from the card, so `CONFIG.TXT` must be correct.
-pub fn client_config<'a>(creds: Option<Credentials<'a>>) -> ClientSessionConfig<'a> {
-    ClientSessionConfig {
-        creds,
-        ca_chain: anchor(),
-        // Only used to verify the certificate; no SNI is sent. See
-        // [`SERVER_IDENTITY`].
-        server_name: Some(SERVER_IDENTITY),
-        auth_mode: AuthMode::Required,
-        min_version: TlsVersion::Tls1_2,
-        ..ClientSessionConfig::new()
+/// It blocks this executor for as long as a whole handshake takes. The
+/// network task calls this while Wi-Fi connects, which it waits for anyway.
+pub fn warm(client: &Client) {
+    let started = Instant::now();
+    match client.warm() {
+        Warm::Nothing => {}
+        Warm::Warmed => esp_println::println!(
+            "teddiebox: tls key warmed in {} ms",
+            started.elapsed().as_millis()
+        ),
+        // The handshake repeats this and reports its own errors.
+        Warm::Failed(e) => esp_println::println!("teddiebox: tls could not warm the key — {e:?}"),
     }
 }
 
@@ -562,12 +444,7 @@ pub async fn probe(client: &Client, stack: &Stack<'_>, server: &str) -> Result<(
         esp_alloc::HEAP.free()
     );
 
-    let mut session = Session::new(
-        client.tls,
-        socket,
-        &SessionConfig::Client(client_config(None)),
-    )
-    .map_err(Error::Handshake)?;
+    let mut session = client.session(socket, false).map_err(Error::Handshake)?;
 
     use mbedtls_rs::io::Write;
     session
@@ -613,13 +490,8 @@ pub async fn prime(client: &Client, stack: &Stack<'_>, server: &str) -> Result<(
     let mut rx = [0u8; TCP_BUFFER];
     let mut tx = [0u8; TCP_BUFFER];
     let socket = connect(stack, address, port, &mut rx, &mut tx).await?;
-    let mut session = Session::new(
-        client.tls,
-        socket,
-        &SessionConfig::Client(client_config(client.credentials())),
-    )
-    .map_err(Error::Handshake)?;
-    client.handshake(&mut session).await?;
+    let mut session = client.session(socket, true).map_err(Error::Handshake)?;
+    handshake(client, &mut session).await?;
     let _ = session.close().await;
     Ok(())
 }
@@ -648,13 +520,8 @@ pub async fn length(
     let mut socket = connect(stack, address, port, &mut rx, &mut tx).await?;
     socket.set_timeout(Some(IDLE_TIMEOUT));
 
-    let mut session = Session::new(
-        client.tls,
-        socket,
-        &SessionConfig::Client(client_config(client.credentials())),
-    )
-    .map_err(Error::Handshake)?;
-    client.handshake(&mut session).await?;
+    let mut session = client.session(socket, true).map_err(Error::Handshake)?;
+    handshake(client, &mut session).await?;
 
     let mut uid = ruid;
     uid.reverse();
@@ -757,13 +624,8 @@ pub async fn fetch(
     // Connected; now use the idle timeout.
     socket.set_timeout(Some(IDLE_TIMEOUT));
 
-    let mut session = Session::new(
-        client.tls,
-        socket,
-        &SessionConfig::Client(client_config(client.credentials())),
-    )
-    .map_err(Error::Handshake)?;
-    client.handshake(&mut session).await?;
+    let mut session = client.session(socket, true).map_err(Error::Handshake)?;
+    handshake(client, &mut session).await?;
 
     let mut uid = ruid;
     uid.reverse();
@@ -867,13 +729,8 @@ pub async fn get_path(
     let mut socket = connect(stack, address, port, &mut rx, &mut tx).await?;
     socket.set_timeout(Some(IDLE_TIMEOUT));
 
-    let mut session = Session::new(
-        client.tls,
-        socket,
-        &SessionConfig::Client(client_config(client.credentials())),
-    )
-    .map_err(Error::Handshake)?;
-    client.handshake(&mut session).await?;
+    let mut session = client.session(socket, true).map_err(Error::Handshake)?;
+    handshake(client, &mut session).await?;
 
     let mut request = [0u8; 256];
     let request_len = teddiebox_cloud::build_path_request(&mut request, path, server, None)
@@ -998,19 +855,4 @@ async fn hand_over(bytes: &[u8], sink: &mut dyn FnMut(&[u8]) -> usize) {
             Timer::after(Duration::from_millis(20)).await;
         }
     }
-}
-
-/// Parses the box's credentials, read from flash at boot by
-/// [`crate::identity::load`]. Called once per boot, by [`Client::credentials`].
-///
-/// `None` is not a failure: without credentials the box can still download
-/// what teddyCloud already has. They identify the box, which teddyCloud needs
-/// to fetch a figure it does not have.
-fn parse_credentials() -> Option<Credentials<'static>> {
-    let held = identity()?;
-    Some(Credentials {
-        // Borrowed, not copied, which is why the identity is a static.
-        certificate: Certificate::new_no_copy(held.certificate()).ok()?,
-        private_key: PrivateKey::new(X509::DER(held.key()), None).ok()?,
-    })
 }

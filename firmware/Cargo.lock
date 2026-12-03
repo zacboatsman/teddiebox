@@ -2878,6 +2878,7 @@ dependencies = [
  "teddiebox-ota",
  "teddiebox-portal",
  "teddiebox-taf",
+ "teddiebox-tls",
  "teddiebox-wifikey",
  "tlv320dac3100",
  "trf7962a",
@@ -2907,6 +2908,13 @@ name = "teddiebox-taf"
 version = "0.1.0"
 dependencies = [
  "heapless 0.9.4",
+]
+
+[[package]]
+name = "teddiebox-tls"
+version = "0.1.0"
+dependencies = [
+ "mbedtls-rs",
 ]
 
 [[package]]
