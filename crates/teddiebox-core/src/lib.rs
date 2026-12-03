@@ -420,12 +420,10 @@ impl Core {
             Event::PlaybackEnded => extend(actions, self.playback.on_playback_ended()),
 
             Event::Slap(side, _) => {
+                // Left goes forward, as on a stock box.
                 let _ = actions.push(match side {
-                    // Left goes back, right goes forward, like media player
-                    // controls. This matches the ears: the larger ear is on
-                    // the right and also skips forward.
-                    Side::Left => self.skip_back(at),
-                    Side::Right => Action::NextTrack,
+                    Side::Left => Action::NextTrack,
+                    Side::Right => self.skip_back(at),
                 });
             }
 
@@ -974,10 +972,8 @@ mod tests {
         );
     }
 
-    /// The larger ear is on the box's right, and right goes forward, like a
-    /// slap on that side. See `teddiebox_board::slap_side`. The skip
-    /// happens while the ear is still held: waiting for the release makes the
-    /// box feel unresponsive.
+    /// The skip happens while the ear is still held: waiting for the release
+    /// makes the box feel unresponsive.
     #[test]
     fn a_long_press_on_the_right_ear_skips_forward() {
         // Given
@@ -1376,25 +1372,27 @@ mod tests {
         assert!(!actions.iter().any(|a| matches!(a, Action::SetLed(_))));
     }
 
+    /// Stock firmware's default (`slap_dir = 1`), and what Tonies' own
+    /// instructions say.
     #[test]
-    fn a_slap_on_the_right_goes_to_the_next_chapter() {
+    fn a_slap_on_the_left_goes_to_the_next_chapter() {
         // Given
         let mut c = core();
 
         // When
-        let actions = c.handle(Event::Slap(Side::Right, 0), &Index);
+        let actions = c.handle(Event::Slap(Side::Left, 0), &Index);
 
         // Then
         assert!(contains(&actions, Action::NextTrack));
     }
 
     #[test]
-    fn a_slap_on_the_left_skips_backward() {
+    fn a_slap_on_the_right_skips_backward() {
         // Given
         let mut c = core();
 
         // When
-        let actions = c.handle(Event::Slap(Side::Left, 0), &Index);
+        let actions = c.handle(Event::Slap(Side::Right, 0), &Index);
 
         // Then
         assert!(contains(&actions, Action::RestartChapter), "{actions:?}");
@@ -1522,10 +1520,10 @@ mod tests {
     fn any_skip_counts_for_the_ten_seconds() {
         // Given
         let mut c = core();
-        c.handle(Event::Slap(Side::Right, 60_000), &Index);
+        c.handle(Event::Slap(Side::Left, 60_000), &Index);
 
         // When
-        let actions = c.handle(Event::Slap(Side::Left, 69_000), &Index);
+        let actions = c.handle(Event::Slap(Side::Right, 69_000), &Index);
 
         // Then
         assert!(contains(&actions, Action::PrevTrack), "{actions:?}");
@@ -1541,7 +1539,7 @@ mod tests {
         c.handle(Event::TagPresent(TAG), &Index);
 
         // When
-        let actions = c.handle(Event::Slap(Side::Left, 65_000), &Index);
+        let actions = c.handle(Event::Slap(Side::Right, 65_000), &Index);
 
         // Then
         assert!(contains(&actions, Action::PrevTrack), "{actions:?}");

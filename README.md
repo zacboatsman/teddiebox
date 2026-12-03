@@ -44,7 +44,8 @@ teddiebox remembers the position of every story, also across power-off.
 
 - **Hold an ear** for about half a second: the larger (right) ear skips
   forward, the smaller one back.
-- **Slap the side** of the box: right side forward, left side back.
+- **Slap the side** of the box: left side forward, right side back, as on a
+  stock box.
 
 As on a stock box, forward from the last chapter starts the first. Back starts
 the chapter again; within ten seconds of the last skip or of the story
