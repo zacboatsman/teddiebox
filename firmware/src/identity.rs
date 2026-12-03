@@ -67,7 +67,7 @@ pub fn load() {
     };
 
     let mut certificate = [0u8; tls::CERT_BYTES];
-    let mut key = [0u8; tls::CERT_BYTES];
+    let mut key = [0u8; tls::KEY_BYTES];
     let certificate_len = match assets.read_file(CERTIFICATE, &mut certificate) {
         Ok(len) => len,
         Err(trouble) => {

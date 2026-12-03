@@ -111,11 +111,19 @@ pub struct Fetched {
     pub seconds: u32,
 }
 
-/// How much room each of the box's two credential files is given.
+/// How much room a certificate is given: the box's own, and the CA it trusts.
 ///
-/// The real ones are 1030 and 1190 bytes; this leaves room for a new
-/// certificate. A file that fills the buffer is refused, not truncated.
+/// The box's is 1030 bytes; this leaves room for a CA of another size. A file
+/// that fills the buffer is refused, not truncated.
 pub const CERT_BYTES: usize = 1536;
+
+/// How much room the box's private key is given.
+///
+/// It is an RSA-2048 key, 1190 bytes on the box. An RSA-2048 key in DER is
+/// at most 1193 bytes as PKCS#1 and 1219 as PKCS#8, so either fits. The
+/// buffer is a static, and every byte it does not need is taken from the
+/// stack.
+pub const KEY_BYTES: usize = 1280;
 
 /// The common name teddyCloud's server certificate carries.
 ///
@@ -148,7 +156,7 @@ const SERVER_IDENTITY: &CStr = c"TeddyCloud Server";
 struct Identity {
     certificate: [u8; CERT_BYTES],
     certificate_len: usize,
-    key: [u8; CERT_BYTES],
+    key: [u8; KEY_BYTES],
     key_len: usize,
 }
 
@@ -213,13 +221,13 @@ static IDENTITY: CsMutex<RefCell<Option<&'static Identity>>> = CsMutex::new(RefC
 /// worked: a second call is refused, since a session may be using the
 /// credentials.
 pub fn set_identity(certificate: &[u8], key: &[u8]) -> bool {
-    if certificate.len() > CERT_BYTES || key.len() > CERT_BYTES {
+    if certificate.len() > CERT_BYTES || key.len() > KEY_BYTES {
         return false;
     }
     let mut held = Identity {
         certificate: [0; CERT_BYTES],
         certificate_len: certificate.len(),
-        key: [0; CERT_BYTES],
+        key: [0; KEY_BYTES],
         key_len: key.len(),
     };
     held.certificate[..certificate.len()].copy_from_slice(certificate);
