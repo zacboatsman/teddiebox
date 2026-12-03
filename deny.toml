@@ -15,6 +15,10 @@ ignore = [
     # Reached only through esp-config's `build` feature, which the esp-hal
     # crates' build scripts use to read their configuration.
     { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml: unmaintained; build-time YAML parsing in esp-config" },
+    # Reached only through esp-idf-sys, which mbedtls-rs-sys depends on for
+    # ESP-IDF targets. The firmware's target is bare metal, so esp-idf-sys is
+    # never built.
+    { id = "RUSTSEC-2026-0543", reason = "chrono: unmaintained; only under esp-idf-sys, not built for the firmware's target" },
 ]
 
 [licenses]
