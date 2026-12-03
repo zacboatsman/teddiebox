@@ -902,6 +902,26 @@ impl Mounted {
         }
     }
 
+    /// Reads the crash report into `buffer`, cut short if it is longer, and
+    /// says how much it read: nothing when there is none.
+    pub fn read_crash_report(&self, buffer: &mut [u8]) -> usize {
+        let Ok(file) = self
+            .volumes
+            .open_file_in_dir(self.root, CRASH_REPORT, Mode::ReadOnly)
+        else {
+            return 0;
+        };
+        let mut filled = 0;
+        while filled < buffer.len() {
+            match self.read(file, &mut buffer[filled..]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => filled += n,
+            }
+        }
+        self.close_file(file);
+        filled
+    }
+
     /// Replaces the crash report, `CRASH.TXT` in the card's root, with
     /// `text`. Only the last crash is kept.
     pub fn write_crash_report(&self, text: &[u8]) -> Result<(), &'static str> {

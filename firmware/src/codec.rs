@@ -74,6 +74,7 @@ impl<'a> Codec<'a> {
             Ok(()) => {
                 esp_println::println!("teddiebox: codec configured");
                 CODEC_READY.store(true, Ordering::Relaxed);
+                crate::status::note_codec(true);
 
                 // The start-up volume, matching the reducer's starting step
                 // (see `BOOT_VOLUME_DB`).
@@ -96,9 +97,12 @@ impl<'a> Codec<'a> {
                     Err(_) => esp_println::println!("teddiebox: codec flags unreadable"),
                 }
             }
-            Err(_) => esp_println::println!(
-                "teddiebox: codec did not answer — check board::DAC_RESET_RUNS_HIGH"
-            ),
+            Err(_) => {
+                esp_println::println!(
+                    "teddiebox: codec did not answer — check board::DAC_RESET_RUNS_HIGH"
+                );
+                crate::status::note_codec(false);
+            }
         }
         Self {
             dac,

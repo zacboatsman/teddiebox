@@ -91,6 +91,11 @@ pub fn report() {
     }
 }
 
+/// The most the C heap has held at once, in bytes.
+pub fn c_peak() -> usize {
+    C_HEAP.stats().max_usage
+}
+
 /// Bytes free in the C heap, which mbedtls shares with the driver.
 pub fn c_free() -> usize {
     C_HEAP.free()

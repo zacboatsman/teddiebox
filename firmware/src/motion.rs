@@ -11,10 +11,11 @@ use esp_hal::gpio::Input;
 use lis3dh::{clamped_threshold, regs as lis, ClickAxes, ClickConfig, Lis3dh};
 use mma8451::Mma8451;
 use teddiebox_board as board;
+use teddiebox_core::status::Accelerometer;
 use teddiebox_core::Event;
 
 use crate::i2c_bus::{Bus, Device};
-use crate::inputs;
+use crate::{inputs, status};
 
 /// Samples either part's FIFO holds when full.
 const FIFO_DEPTH: usize = lis3dh::FIFO_DEPTH;
@@ -53,7 +54,13 @@ impl<'a> Motion<'a> {
     /// codec, which also answers there. `None` if no accelerometer answered
     /// or it would not start.
     pub(crate) fn start(bus: &'a RefCell<Bus>, irq: Input<'static>) -> Option<Self> {
-        let accel = Self::start_mma8451(bus).or_else(|| Self::start_lis3dh(bus))?;
+        let accel = Self::start_mma8451(bus).or_else(|| Self::start_lis3dh(bus));
+        status::note_accelerometer(match accel {
+            Some(Accel::Mma8451(_)) => Accelerometer::Mma8451,
+            Some(Accel::Lis3dh(..)) => Accelerometer::Lis3dh,
+            None => Accelerometer::Neither,
+        });
+        let accel = accel?;
         Some(Self {
             accel,
             irq,

@@ -24,6 +24,7 @@ mod portal;
 mod setup;
 mod sleep;
 mod stack;
+mod status;
 mod storage;
 mod tls;
 mod update;
@@ -107,6 +108,7 @@ esp_bootloader_esp_idf::esp_app_desc!(
 /// port.
 fn reboot(board: &mut BoardPins, gates: &mut Gates) -> ! {
     esp_println::println!("teddiebox: rebooting");
+    status::note_peaks();
     drain_console();
     board.apply_all(&gates.release_for_reset());
     esp_hal::system::software_reset()
@@ -3073,6 +3075,7 @@ async fn shut_down(
     }
     // The reason was already printed by `perform`.
     esp_println::println!("teddiebox: going dark");
+    status::note_peaks();
     go_dark(board, gates, rgb).await;
     // Deep sleep, because a park keeps the CPU and PLLs running (tens of
     // milliamps) and would keep draining the battery. `autosleep off` parks
@@ -3283,6 +3286,7 @@ async fn main(spawner: Spawner) {
         .await
     }
 
+    status::begin_run();
     spawner.spawn(net(p.WIFI, p.SHA, p.RSA, p.AES).unwrap());
 
     // One task per ear, each waiting on its pin's edge: the GPIO hardware

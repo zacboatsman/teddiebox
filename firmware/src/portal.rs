@@ -21,7 +21,8 @@ use embassy_time::{Duration, Timer};
 use esp_hal::peripherals::{GPIO44, UART0, WIFI};
 use esp_hal::uart::{Config as UartConfig, ConfigError, UartRx};
 use teddiebox_console::{Command, CommandWatch};
-use teddiebox_core::{heapless, LedState};
+use teddiebox_core::status::{Card, Status};
+use teddiebox_core::{heapless, status as wording, LedState};
 use teddiebox_portal::page::Message;
 use teddiebox_portal::submission::{examine, Submission};
 use teddiebox_portal::{dhcp, http, multipart, page, MAX_BODY, MAX_CONFIG};
@@ -29,7 +30,7 @@ use teddiebox_portal::{dhcp, http, multipart, page, MAX_BODY, MAX_CONFIG};
 use crate::net;
 use crate::storage::{CertificateError, Mounted};
 use crate::tls;
-use crate::{heap, stack};
+use crate::{battery, heap, stack, status};
 
 /// How long the box will sit with its radio up before restarting itself.
 ///
@@ -699,11 +700,15 @@ async fn send_page(
     messages: &[Message<'_>],
 ) {
     let ca = page::ca_status(ca_on_card(card));
-    let head = http::head(status, page::length(config, messages, &ca));
+    let mut crash = [0u8; CRASH_TEXT];
+    let mut about = heapless::String::<{ wording::TEXT }>::new();
+    // The longest text fits; a cut one is still worth showing.
+    let _ = box_status(card, &mut crash).write_text(&mut about);
+    let head = http::head(status, page::length(config, messages, &ca, &about));
     if write_all(socket, &head).await.is_err() {
         return;
     }
-    for piece in page::pieces(config, messages, &ca) {
+    for piece in page::pieces(config, messages, &ca, &about) {
         let sent = match piece {
             page::Piece::Literal(text) => write_all(socket, text.as_bytes()).await,
             page::Piece::Escaped(bytes) => write_escaped(socket, bytes).await,
@@ -713,6 +718,29 @@ async fn send_page(
         }
     }
     let _ = socket.flush().await;
+}
+
+/// Room for the card's crash report: `crash` writes one shorter than this.
+const CRASH_TEXT: usize = 256;
+
+/// What the box says about itself: what the last normal run kept, and what
+/// setup mode reads now.
+fn box_status<'a>(card: Option<&Mounted>, crash: &'a mut [u8]) -> Status<'a> {
+    let filled = card.map_or(0, |card| card.read_crash_report(crash));
+    Status {
+        version: env!("TEDDIEBOX_VERSION"),
+        battery_mv: battery::pack_mv_now(),
+        card: match card.map(Mounted::free_space) {
+            None => Card::Missing,
+            Some(None) => Card::Uncounted,
+            Some(Some((free, total))) => Card::Space { free, total },
+        },
+        stack_size: stack::size() as u32,
+        last_run: status::last_run(),
+        crash: core::str::from_utf8(&crash[..filled])
+            .ok()
+            .filter(|text| !text.is_empty()),
+    }
 }
 
 /// Writes `bytes` HTML-escaped, [`CHUNK`] at a time.

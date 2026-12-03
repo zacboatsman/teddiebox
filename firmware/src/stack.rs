@@ -76,6 +76,13 @@ pub fn paint() {
     PAINTED_TO.store(stop, Ordering::Relaxed);
 }
 
+/// The stack region's size, in bytes: what [`high_water`] is out of.
+pub fn size() -> usize {
+    let low = (&raw const __stack_chk_guard as usize) + 4;
+    let high = &raw const _stack_start as usize;
+    high.saturating_sub(low)
+}
+
 /// The deepest point the stack has reached, in bytes used.
 ///
 /// `None` if [`paint`] never ran, or if all the paint is gone: then the stack
@@ -99,7 +106,7 @@ pub fn high_water() -> Option<Used> {
 
     Some(Used {
         bytes: high.saturating_sub(at),
-        total: high.saturating_sub(low),
+        total: size(),
         exhausted: at >= painted_to,
     })
 }

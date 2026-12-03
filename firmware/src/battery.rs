@@ -196,6 +196,11 @@ pub(crate) fn take_pack_empty_latch() -> bool {
 static PACK_MV: AtomicU32 = AtomicU32::new(0);
 static PACK_SAMPLES: AtomicU32 = AtomicU32::new(0);
 
+/// The most recent single reading of the pack, if there is one yet.
+pub(crate) fn pack_mv_now() -> Option<u32> {
+    (PACK_SAMPLES.load(Ordering::Relaxed) > 0).then(|| PACK_MV.load(Ordering::Relaxed))
+}
+
 /// Whether the battery is too low to spend radio time nobody asked for.
 ///
 /// No reading yet counts as not low. The sense task samples every two seconds,

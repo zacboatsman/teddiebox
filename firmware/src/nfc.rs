@@ -126,6 +126,7 @@ impl Reader {
             }
         }
 
+        crate::status::note_reader(agreed);
         if agreed {
             esp_println::println!("teddiebox: nfc reader answers, field on ({attempts} attempts)");
         } else {
@@ -838,6 +839,7 @@ pub(crate) async fn nfc_reader(
         Ok(reader) => reader,
         Err(reason) => {
             esp_println::println!("teddiebox: nfc failed — {reason}");
+            crate::status::note_reader(false);
             return;
         }
     };
