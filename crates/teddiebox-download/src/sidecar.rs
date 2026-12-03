@@ -14,15 +14,17 @@ use core::fmt::Write as _;
 use heapless::String;
 use teddiebox_cloud::ETag;
 
-/// Room for `length = 4294967295\n` plus `etag = ` and the longest ETag kept.
+/// Room for `length = 4294967295\n`, `etag = ` and the longest ETag kept,
+/// and `order = 4294967295\n`.
 pub const MAX_SIDECAR: usize = 128;
 
 /// The rendered sidecar must never be truncated. The longest possible one is
 /// `length = ` (9) + u32::MAX (10 digits) + newline (1) + `etag = ` (7) +
-/// MAX_ETAG (64) + newline (1) = 92 bytes.
+/// MAX_ETAG (64) + newline (1) + `order = ` (8) + u32::MAX (10) + newline (1)
+/// = 111 bytes.
 #[allow(clippy::int_plus_one)]
 const _: () = assert!(
-    MAX_SIDECAR >= 9 + 10 + 1 + 7 + teddiebox_cloud::MAX_ETAG + 1,
+    MAX_SIDECAR >= 9 + 10 + 1 + 7 + teddiebox_cloud::MAX_ETAG + 1 + 8 + 10 + 1,
     "MAX_SIDECAR must hold the longest possible sidecar render"
 );
 
@@ -32,6 +34,10 @@ pub struct Sidecar {
     pub length: u32,
     /// What to validate a resume against. Absent if the server sent none.
     pub etag: Option<ETag>,
+    /// Where the download came in the order the box downloads stories, newer
+    /// higher; see [`crate::Survey`]. Absent from a sidecar written before
+    /// the box kept the order.
+    pub order: Option<u32>,
 }
 
 impl Sidecar {
@@ -43,12 +49,16 @@ impl Sidecar {
         if let Some(etag) = &self.etag {
             let _ = writeln!(out, "etag = {etag}");
         }
+        if let Some(order) = self.order {
+            let _ = writeln!(out, "order = {order}");
+        }
         out
     }
 
     pub fn parse(text: &str) -> Result<Self, DownloadError> {
         let mut length = None;
         let mut etag = None;
+        let mut order = None;
 
         for raw in text.lines() {
             // Split on the first '=' only: an ETag may contain more. A line
@@ -67,6 +77,9 @@ impl Sidecar {
                     )
                 }
                 "etag" => etag = ETag::try_from(value.trim()).ok(),
+                // Unreadable is no order: the download then counts as the
+                // oldest, which only makes it go a little sooner.
+                "order" => order = value.trim().parse().ok(),
                 // Ignore unknown keys, so newer firmware's files still work.
                 _ => {}
             }
@@ -75,6 +88,7 @@ impl Sidecar {
         Ok(Self {
             length: length.ok_or(DownloadError::MalformedSidecar)?,
             etag,
+            order,
         })
     }
 }
@@ -91,6 +105,7 @@ mod tests {
         let original = Sidecar {
             length: 27841285,
             etag: Some(etag),
+            order: None,
         };
         let text = original.render();
 
@@ -110,6 +125,7 @@ mod tests {
         let sidecar = Sidecar {
             length: 27841285,
             etag: Some(etag),
+            order: None,
         };
 
         // When
@@ -119,12 +135,44 @@ mod tests {
         assert_eq!(text.as_str(), "length = 27841285\netag = \"v1\"\n");
     }
 
+    /// Read when the card needs room: the oldest download goes first.
+    #[test]
+    fn a_sidecar_keeps_where_its_download_came_in_the_order() {
+        // Given
+        let sidecar = Sidecar {
+            length: 12,
+            etag: None,
+            order: Some(7),
+        };
+
+        // When
+        let text = sidecar.render();
+
+        // Then
+        assert_eq!(text.as_str(), "length = 12\norder = 7\n");
+        assert_eq!(Sidecar::parse(&text).unwrap(), sidecar);
+    }
+
+    /// Written before the box kept the order.
+    #[test]
+    fn a_sidecar_without_an_order_has_none() {
+        // Given
+        let text = "length = 12\n";
+
+        // When
+        let sidecar = Sidecar::parse(text).unwrap();
+
+        // Then
+        assert_eq!(sidecar.order, None);
+    }
+
     #[test]
     fn a_server_that_sent_no_etag_leaves_the_line_out() {
         // Given
         let sidecar = Sidecar {
             length: 12,
             etag: None,
+            order: None,
         };
 
         // When
@@ -206,6 +254,7 @@ mod tests {
         let sidecar = Sidecar {
             length: u32::MAX,
             etag: Some(etag),
+            order: None,
         };
 
         // When

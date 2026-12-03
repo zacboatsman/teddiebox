@@ -38,7 +38,11 @@ mod tests {
     use crate::Sidecar;
 
     fn sidecar(length: u32) -> Sidecar {
-        Sidecar { length, etag: None }
+        Sidecar {
+            length,
+            etag: None,
+            order: None,
+        }
     }
 
     #[test]

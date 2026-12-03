@@ -304,6 +304,7 @@ impl Transfer {
                     Placement::Restart => self.head.total.map(|length| Sidecar {
                         length,
                         etag: self.head.etag.clone(),
+                        order: None,
                     }),
                     Placement::Continue | Placement::Refuse => None,
                 };
@@ -604,6 +605,7 @@ mod tests {
                 sidecar: Some(Sidecar {
                     length: 4_000,
                     etag: etag(),
+                    order: None,
                 }),
             }
         );
