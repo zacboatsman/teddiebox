@@ -1100,6 +1100,7 @@ version = "0.1.0"
 dependencies = [
  "heapless",
  "teddiebox-board",
+ "teddiebox-cloud",
  "teddiebox-config",
  "teddiebox-download",
 ]

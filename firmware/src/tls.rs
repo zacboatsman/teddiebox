@@ -683,6 +683,42 @@ pub async fn get_path(
     exchange(client, stack, server, &request[..request_len], sink).await
 }
 
+/// Opens a connection to `server` and writes what `next` puts in each chunk
+/// it is given, until it puts nothing: teddyCloud's telemetry, which is not
+/// HTTP and gets no answer. The connection closes cleanly after, so the
+/// server reads all of it.
+pub async fn send_raw(
+    client: &Client,
+    stack: &Stack<'_>,
+    server: &str,
+    next: &mut dyn FnMut(&mut [u8]) -> usize,
+) -> Result<(), Error> {
+    let mut name = [0u8; MAX_NAME];
+    let (_host, address, port) = resolve(stack, server, &mut name).await?;
+
+    let mut rx = [0u8; TCP_BUFFER];
+    let mut tx = [0u8; TCP_BUFFER];
+    let mut socket = connect(stack, address, port, &mut rx, &mut tx).await?;
+    socket.set_timeout(Some(IDLE_TIMEOUT));
+
+    let mut session = client.session(socket, true).map_err(Error::Handshake)?;
+    handshake(client, &mut session).await?;
+
+    use mbedtls_rs::io::Write;
+    let mut chunk = [0u8; 256];
+    loop {
+        let n = next(&mut chunk);
+        if n == 0 {
+            break;
+        }
+        session
+            .write_all(&chunk[..n])
+            .await
+            .map_err(Error::Stream)?;
+    }
+    session.close().await.map_err(Error::Stream)
+}
+
 /// Sends `request`, a whole HTTP request, to `server`, passes the answer's
 /// body to `sink`, and returns how many bytes it carried. As for
 /// [`get_path`], `sink` returns `false` to stop.

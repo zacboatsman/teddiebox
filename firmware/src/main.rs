@@ -27,6 +27,7 @@ mod sleep;
 mod stack;
 mod status;
 mod storage;
+mod telemetry;
 mod tls;
 mod update;
 mod watchdog;
@@ -685,6 +686,12 @@ fn set_ears_skip(value: bool) {
     critical_section::with(|cs| SETTINGS.borrow_ref_mut(cs).set_ears_skip(value));
 }
 
+/// Whether the box tells teddyCloud what happens to it: on unless the card
+/// says no.
+pub(crate) fn telemetry_on() -> bool {
+    critical_section::with(|cs| SETTINGS.borrow_ref(cs).config().telemetry).unwrap_or(true)
+}
+
 /// Which system sounds the box speaks, as the card last said.
 fn language() -> Language {
     critical_section::with(|cs| SETTINGS.borrow_ref(cs).config().language).unwrap_or_default()
@@ -1120,6 +1127,9 @@ fn perform(action: Action, index: &CardIndex<'_>, token: Option<[u8; 32]>) {
     match action {
         Action::Play { tag, from } => {
             let path = teddiebox_download::content_path(tag.0);
+            if let Some(audio_id) = index.card().read_audio_id(path.directory, path.file) {
+                telemetry::record(teddiebox_cloud::rtnl::Entry::AudioId(audio_id));
+            }
             // Both kinds are under `CONTENT/`. The request says which, since a
             // download's position is saved apart from stock content.
             let request = if index.on_stock_card(path.directory, path.file) {
@@ -1359,7 +1369,9 @@ fn apply(reducer: &mut Core, card: &storage::Mounted, event: Event, token: Optio
     reducer.note_ears_skip(ears_skip());
     reducer.note_tilt_and_tap(tilt_and_tap());
     let index = CardIndex::new(card);
-    for action in reducer.handle(event, &index) {
+    let actions = reducer.handle(event, &index);
+    telemetry::note(event, &actions);
+    for action in actions {
         perform(action, &index, token);
     }
 }
@@ -2037,7 +2049,8 @@ async fn serve_get_while_connected(
                 esp_println::println!("teddiebox: get has no request queued — nothing to fetch")
             }
             Some(FetchRequest { ruid, token }) => {
-                fetch_story(tls, stack, &config.server, ruid, token.as_ref()).await
+                fetch_story(tls, stack, &config.server, ruid, token.as_ref()).await;
+                telemetry::flush(tls, stack, &config.server).await;
             }
         },
     }
@@ -2077,6 +2090,7 @@ async fn prime_while_connected(
     if let Some(update_url) = &config.update_url {
         update::check(tls, stack, update_url).await;
     }
+    telemetry::flush(tls, stack, &config.server).await;
     primed
 }
 

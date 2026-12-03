@@ -22,6 +22,7 @@ pub mod setup_request;
 pub mod sounds;
 pub mod status;
 pub mod supervisor;
+pub mod telemetry;
 pub mod tone;
 mod types;
 mod volume;

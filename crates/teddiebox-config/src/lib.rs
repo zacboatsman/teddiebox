@@ -110,6 +110,9 @@ pub struct Config {
     pub tap_forward: Option<TapForward>,
     /// Which system sounds the box speaks. `None` when the card sets none.
     pub language: Option<Language>,
+    /// Whether the box tells teddyCloud what happens to it, as stock does.
+    /// `None` when the card sets none, which is on.
+    pub telemetry: Option<bool>,
 }
 
 /// The settings teddyCloud's web interface sets too, which reach the box in
@@ -466,6 +469,7 @@ impl Settings {
                 tilt_and_tap: None,
                 tap_forward: None,
                 language: None,
+                telemetry: None,
             },
             overridden: Overridden {
                 ssid: false,
@@ -672,6 +676,7 @@ impl Overridden {
             tilt_and_tap: card.tilt_and_tap,
             tap_forward: card.tap_forward,
             language: card.language,
+            telemetry: card.telemetry,
         }
     }
 }
@@ -722,6 +727,7 @@ struct Fields {
     tilt_and_tap: Option<bool>,
     tap_forward: Option<TapForward>,
     language: Option<Language>,
+    telemetry: Option<bool>,
 }
 
 impl Default for Fields {
@@ -739,6 +745,7 @@ impl Default for Fields {
             tilt_and_tap: None,
             tap_forward: None,
             language: None,
+            telemetry: None,
         }
     }
 }
@@ -814,6 +821,9 @@ impl Fields {
                     _ => return Err(ConfigError::MalformedValue),
                 });
             }
+            "telemetry" => {
+                self.telemetry = Some(parse_bool(strip_comment(value))?);
+            }
             "language" => {
                 self.language = Some(
                     Language::from_name(strip_comment(value)).ok_or(ConfigError::MalformedValue)?,
@@ -859,6 +869,7 @@ impl Fields {
             tilt_and_tap: self.tilt_and_tap,
             tap_forward: self.tap_forward,
             language: self.language,
+            telemetry: self.telemetry,
         })
     }
 }
@@ -2132,5 +2143,17 @@ mod tests {
 
         // Then: nothing was cut off
         assert_eq!(back, longest);
+    }
+
+    #[test]
+    fn telemetry_is_read_when_the_card_sets_it() {
+        // Given
+        let text = "ssid = A\nserver = s:1\ntelemetry = no\n";
+
+        // When
+        let c = Config::parse(text).unwrap();
+
+        // Then
+        assert_eq!(c.telemetry, Some(false));
     }
 }
