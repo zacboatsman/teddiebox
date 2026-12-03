@@ -44,7 +44,10 @@ teddiebox remembers the position of every story, also across power-off.
 
 - **Hold an ear** for about half a second: the larger (right) ear skips
   forward, the smaller one back.
-- **Slap the side** of the box: right side forward, left side back.
+- **Slap the side** of the box: left side forward, right side back, as on a
+  stock box. `tap_forward = right` swaps the sides; `tilt_and_tap = no` turns
+  slaps off. Slaps only work while a story plays, and not for two seconds
+  after headphones go in or come out: the plug jolts the box.
 
 As on a stock box, forward from the last chapter starts the first. Back starts
 the chapter again; within ten seconds of the last skip or of the story
@@ -140,6 +143,8 @@ Options:
 | `speaker_volume_limit` | `3` | loudest speaker volume, `0` to `3`: the steps up to 6, 9, 12 or all 15 |
 | `headphone_volume_limit` | `3` | the same for headphones |
 | `led_brightness` | `on` | how bright the light settles while idle or playing: `on`, `dimmed` or `off` |
+| `tilt_and_tap` | `yes` | slapping the box skips chapters. `yes`/`no`, as for `ears_skip` |
+| `tap_forward` | `left` | which side's slap skips forward: `left` or `right` |
 
 A file without `ssid` or `server` is rejected.
 

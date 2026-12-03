@@ -68,7 +68,7 @@ use teddiebox_core::tone;
 use teddiebox_core::{brightness, LedBrightness, FULL_BRIGHTNESS};
 use teddiebox_core::{
     colour_for, Action, Core, CoreConfig, Ear, Event, Freshness, LedState, Output as AudioOutput,
-    Position, PowerOffReason, TagUid, Unavailable, VolumeLimit,
+    Position, PowerOffReason, TagUid, TiltAndTap, Unavailable, VolumeLimit,
 };
 use teddiebox_download::{
     CardSays, ContentPath, ContentSink, Handshake, Head, Outcome, Pages, Placement, Plan, Sidecar,
@@ -763,6 +763,12 @@ fn ears_skip() -> bool {
     critical_section::with(|cs| SETTINGS.borrow_ref(cs).config().ears_skip)
 }
 
+/// What slaps do, as the card last said. Read on each event, like
+/// [`ears_skip`].
+fn tilt_and_tap() -> TiltAndTap {
+    critical_section::with(|cs| TiltAndTap::from_card(SETTINGS.borrow_ref(cs).config()))
+}
+
 /// Access points one scan reports: the strongest it heard, on any channel.
 const SCAN_LIMIT: usize = 16;
 
@@ -1334,6 +1340,7 @@ fn apply(reducer: &mut Core, card: &storage::Mounted, event: Event, token: Optio
     // Updated on every event, not once a second with the tick, so a press
     // right after `ears skip off` already uses the new setting. It is cheap.
     reducer.note_ears_skip(ears_skip());
+    reducer.note_tilt_and_tap(tilt_and_tap());
     let index = CardIndex::new(card);
     for action in reducer.handle(event, &index) {
         perform(action, &index, token);

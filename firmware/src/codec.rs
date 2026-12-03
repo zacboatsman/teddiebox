@@ -185,7 +185,7 @@ impl<'a> Codec<'a> {
     ///
     /// Only logged when it changes or fails, not on every poll, so a failed
     /// codec or a full input queue does not flood the console.
-    fn poll_headset(&mut self) {
+    pub(crate) fn poll_headset(&mut self) {
         match self.fresh().0.headphones_connected() {
             Ok(now) if now != self.last_detect => {
                 self.detect_failed = false;
@@ -195,7 +195,7 @@ impl<'a> Codec<'a> {
                 // leaving the reducer out of step.
                 HEADPHONES_IN.store(now, Ordering::Relaxed);
                 if inputs::INPUT_EVENTS
-                    .try_send(Event::Headphones(now))
+                    .try_send(Event::Headphones(now, Instant::now().as_millis()))
                     .is_err()
                 {
                     if !self.detect_dropped {

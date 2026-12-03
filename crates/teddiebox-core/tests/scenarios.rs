@@ -42,7 +42,7 @@ fn a_child_plays_a_story_adjusts_the_volume_and_lifts_the_figure() {
     let start = core.handle(Event::TagPresent(TAG), &library);
     core.handle(Event::EarDown(Ear::Larger, 1_000), &library);
     let louder = core.handle(Event::EarUp(Ear::Larger, 1_100), &library);
-    let slap = core.handle(Event::Slap(Side::Right, 2_000), &library);
+    let slap = core.handle(Event::Slap(Side::Left, 2_000), &library);
     let lift = core.handle(Event::TagAbsent, &library);
 
     // Then
