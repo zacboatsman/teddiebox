@@ -76,6 +76,21 @@ pub fn init() {
     }
 }
 
+/// Prints each heap's peak use, its size, and what is in use now.
+///
+/// With the stack report, by the `stack` console command and by the setup
+/// portal.
+pub fn report() {
+    for (name, stats) in [("rust", esp_alloc::HEAP.stats()), ("c", C_HEAP.stats())] {
+        esp_println::println!(
+            "teddiebox: heap {name} peak {} of {} bytes, {} in use",
+            stats.max_usage,
+            stats.size,
+            stats.current_usage
+        );
+    }
+}
+
 /// Bytes free in the C heap, which mbedtls shares with the driver.
 pub fn c_free() -> usize {
     C_HEAP.free()

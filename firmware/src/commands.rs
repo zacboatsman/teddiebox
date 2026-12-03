@@ -12,7 +12,7 @@ use teddiebox_core::Event;
 
 use crate::pins::BoardPins;
 use crate::{
-    audio, battery, go_dark, i2c_bus, inputs, led, nfc, not_in_this_build, ota, reboot,
+    audio, battery, go_dark, heap, i2c_bus, inputs, led, nfc, not_in_this_build, ota, reboot,
     reboot_to_download, set_ears_skip, set_password, set_ssid, sleep_now, stack, FetchRequest,
     ASKED, AUTO_SLEEP, CONTENT_DIRECTORY, CONTENT_FILE, FETCH_REQUEST, LANGUAGE, NET_DOWN, NET_GET,
     NET_REQUEST, NET_SCAN, NET_STATUS, NET_TLS, NET_UP, PCM_FRAMES, REQUEST, REQUEST_CACHE,
@@ -149,7 +149,10 @@ pub(crate) async fn bench(
             NET_REQUEST.store(NET_DOWN, Ordering::Relaxed);
         }
         Some(Command::Get(ruid)) => queue_fetch(ruid),
-        Some(Command::StackReport) => stack::report(),
+        Some(Command::StackReport) => {
+            stack::report();
+            heap::report();
+        }
         Some(Command::OtaStatus) => ota::status(),
         Some(Command::OtaWriteProbe) => ota::write_probe(),
         Some(Command::OtaBoot { slot }) => ota::arm_boot(slot),

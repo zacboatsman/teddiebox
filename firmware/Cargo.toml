@@ -105,7 +105,10 @@ trf7962a = { version = "0.1.0", path = "../crates/trf7962a" }
 esp-radio = { version = "1.0.0-beta.1", features = ["esp32s3", "wifi", "unstable"] }
 # Only the Wi-Fi stack allocates. Without `compat`: src/heap.rs provides the
 # C allocation functions, over a heap of their own.
-esp-alloc = { version = "0.11", default-features = false, features = ["global-allocator"] }
+esp-alloc = { version = "0.11", default-features = false, features = [
+    "global-allocator",
+    "internal-heap-stats",
+] }
 embassy-net = { version = "0.9.1", features = [
     "dhcpv4",
     "dns",
