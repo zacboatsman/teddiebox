@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/batched-writes",
     "crates/lis3dh",
+    "crates/mma8451",
     "crates/teddiebox-assets",
     "crates/teddiebox-audio",
     "crates/teddiebox-board",
